@@ -125,6 +125,27 @@ def _track_burst(track: list, burst_alt: float | None) -> dict | None:
     return {"lat": top[0], "lon": top[1], "alt": burst_alt}
 
 
+def _trim_flown(path: list, lat: float, lon: float, alt: float | None) -> list:
+    """Drop the predicted-path points the sonde has already flown past.
+
+    The stored path starts where the sonde was when the prediction ran; by the
+    next map refresh a fast sonde has overtaken its first point(s), and
+    anchoring the line on the live marker without trimming makes it double
+    back into a visible V. Everything up to and including the point nearest
+    the sonde is dropped, so the line leaves the marker forward along the
+    remaining prediction. Nearness mixes horizontal metres with the altitude
+    difference - a pre-burst path passes twice over similar ground, and
+    altitude is what separates the ascent leg from the descent leg."""
+    best_i, best_d = 0, math.inf
+    for i, (plat, plon, palt) in enumerate(path):
+        d = haversine_km(lat, lon, plat, plon) * 1000.0
+        if alt is not None and palt is not None:
+            d += abs(alt - palt)
+        if d < best_d:
+            best_i, best_d = i, d
+    return path[best_i + 1:]
+
+
 def _metrics_json(m) -> dict:
     """Serialize :class:`windfall.replay.Metrics` to a JSON-safe dict."""
     return {
@@ -158,7 +179,8 @@ def _serialize_subscriber(s: Subscriber) -> dict:
 
 
 def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
-               config_path: str | Path | None = None):
+               config_path: str | Path | None = None, outlook_refresh=None,
+               outlook_status=None):
     """Build the FastAPI app. ``store`` is injected so tests can pass an
     in-memory Store and the CLI can pass ``Store(cfg.db_path)``. ``ntfy_sink``
     (an :class:`~tallyho.notify.NtfySink`) is likewise injectable so the
@@ -168,7 +190,14 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
     into the same instance the ``/api/events`` endpoint fans out from; when
     ``None`` a fresh one is built. ``config_path`` is the config.toml the
     settings editor writes; when ``None`` (embedders/tests that don't wire one)
-    the settings page is read-only."""
+    the settings page is read-only. ``outlook_refresh`` is the daemon's
+    request-a-recompute callback (``App._request_outlook_refresh``); when
+    ``None`` (standalone ``tallyho web`` - a different process with no worker)
+    ``POST /api/outlook/refresh`` reports 409 instead. ``outlook_status`` is
+    the matching what-is-in-flight query (``App._outlook_status``), returning
+    ``{"busy": bool, "progress": {"stage", "done", "total"} | None}`` - it
+    gates double-requests and drives the dashboard's Recompute button state
+    and stage tag via ``GET /api/outlook``."""
     try:
         from fastapi import FastAPI, HTTPException, Request, Response
         from fastapi.responses import FileResponse, JSONResponse
@@ -447,17 +476,87 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         log.info("cleared alert history: %d row(s)", deleted)
         return {"deleted": deleted}
 
+    @app.get("/api/outlook")
+    def outlook(limit: int = 5, offset: int = 0):
+        """One page of upcoming hypothetical launches (the future-launch
+        outlook) grouped by launch site: ``limit``/``offset`` count *sites*,
+        each shipped complete with all its launches so groups never split
+        across pages. Sites are ordered by their soonest upcoming launch,
+        launches chronological within a site, per-watched-location landing
+        probabilities resolved to names; ``total`` is the unpaged site count
+        for page controls. Paths are omitted - the map endpoint carries them.
+        ``gfs_cycle``/``computed_at`` sit at the top level (the table is
+        wholesale-replaced per refresh, so they are uniform; null when empty).
+        ``busy`` and ``progress`` (which stage a refresh is in - forecast
+        download, site list, per-launch runs - with x-of-y counts) mirror the
+        daemon so every open dashboard keeps its Recompute button state and
+        busy tag honest, not just the tab that clicked."""
+        names = {s.id: s.name for s in store.list_subscribers(active_only=False)}
+        sites = []
+        gfs_cycle = computed_at = None
+        for g in store.list_outlook_grouped(limit=limit, offset=offset):
+            rows = []
+            for r in g["rows"]:
+                probs = sorted(
+                    ({"id": sid, "name": names.get(sid, f"#{sid}"), "p": p}
+                     for sid, p in r["probs"].items()),
+                    key=lambda x: x["p"], reverse=True)
+                rows.append({
+                    "launch_time": r["launch_time"], "land_lat": r["land_lat"],
+                    "land_lon": r["land_lon"], "land_eta": r["land_eta"],
+                    "radius_km": r["radius_km"], "n_members": r["n_members"],
+                    "probs": probs, "p_max": probs[0]["p"] if probs else 0.0,
+                })
+                gfs_cycle, computed_at = r["gfs_cycle"], r["computed_at"]
+            sites.append({
+                "site_id": g["site_id"], "site_name": g["site_name"],
+                "site_lat": g["site_lat"], "site_lon": g["site_lon"],
+                "n_launches": len(rows),
+                "p_max": max(r["p_max"] for r in rows),
+                "rows": rows,
+            })
+        st = outlook_status() if outlook_status else {}
+        return {"busy": bool(st.get("busy")), "progress": st.get("progress"),
+                "gfs_cycle": gfs_cycle, "computed_at": computed_at,
+                "sites": sites, "total": store.count_outlook_sites(),
+                "limit": limit, "offset": offset}
+
+    @app.post("/api/outlook/refresh")
+    def refresh_outlook():
+        """Request an outlook recompute now (all nearby sites - the table is
+        wholesale-replaced per refresh, so there is no per-site recompute).
+        Fire-and-forget: the worker computes in the background and the result
+        lands via the ``outlook`` SSE event. While a refresh is already in
+        flight the request is a no-op (``requested: false``) - the button is
+        disabled then, but a stale tab or a race can still POST."""
+        if not cfg.outlook.enabled:
+            raise HTTPException(status_code=409, detail="the outlook is disabled "
+                                "- enable it under Settings first")
+        if outlook_refresh is None:
+            raise HTTPException(status_code=409, detail="outlook recompute needs "
+                                "the daemon's worker - use the dashboard served "
+                                "by 'tallyho run', not the standalone web UI")
+        if outlook_status is not None and outlook_status().get("busy"):
+            return {"requested": False, "busy": True}
+        outlook_refresh()
+        return {"requested": True, "busy": True}
+
     @app.get("/api/map")
-    def map_data(landings_limit: int = 50):
+    def map_data(landings_limit: int = 50, outlook_limit: int = 500):
         """One GeoJSON FeatureCollection for the map. NOTE: GeoJSON coordinates
         are [longitude, latitude] - the reverse of Leaflet's (lat, lon).
+        ``outlook_limit`` caps the outlook features at the soonest N launches -
+        a wide watch area can hold thousands, and a path polyline for each
+        would swamp both the payload and Leaflet.
 
         Feature kinds: ``launch`` (where the flight started), ``track`` (the
         actual flown path LineString, launch → current position), ``flight``
         (current position), ``path`` (the predicted trajectory LineString,
         current position → landing), ``prediction`` (the predicted landing point
-        + uncertainty), ``landing`` (actual recorded landing), and ``subscriber``
-        (watched location). ``track``/``path`` features carry optional
+        + uncertainty), ``landing`` (actual recorded landing), ``subscriber``
+        (watched location), and ``outlook``/``outlook_path`` (a hypothetical
+        future launch's predicted landing + simulated trajectory - see
+        tallyho.outlook). ``track``/``path`` features carry optional
         ``burst_lat/lon/alt`` properties - the observed burst point (the track's
         apogee, once a burst was recorded) and the predicted one (from a
         pre-burst prediction) respectively - for the burst markers."""
@@ -465,8 +564,8 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         # Current fix per active flight, for stitching the track/path lines to
         # the live marker below. The flight row updates every frame, but the
         # track breadcrumb is downsampled (~250 m / 30 s) and the path is a
-        # snapshot from the last prediction run - drawn as stored, both lines
-        # visibly trail/miss the marker.
+        # snapshot from the last prediction run - without stitching, both
+        # lines visibly trail/miss the marker.
         live_fix: dict[tuple, list] = {}
         flight_rows: dict[tuple, dict] = {}
         for f in store.active_flights():
@@ -513,14 +612,20 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                 "properties": props,
             })
         for pp in store.latest_paths_for_active():
-            # path rows store [lat, lon, alt]; GeoJSON wants [lon, lat]
-            coords = [[pt[1], pt[0]] for pt in pp["path"]]
-            # re-anchor on the live marker: the stored path starts where the
-            # sonde was when last predicted. Replace (don't prepend) - the
-            # sonde flew roughly along the path, so prepending doubles back.
+            path = pp["path"]
+            # re-anchor on the live marker: trim the points the sonde has
+            # already flown past (see _trim_flown), then start the line at the
+            # marker itself. Skips drawing entirely when the sonde has caught
+            # up with its own predicted landing (nothing left to show).
             fix = live_fix.get((pp["serial"], pp["launch_day"]))
-            if fix is not None and coords:
-                coords[0] = fix
+            if fix is not None and path:
+                frow = flight_rows.get((pp["serial"], pp["launch_day"]))
+                path = _trim_flown(path, fix[1], fix[0],
+                                   frow["last_alt"] if frow else None)
+                # path rows store [lat, lon, alt]; GeoJSON wants [lon, lat]
+                coords = [fix] + [[pt[1], pt[0]] for pt in path]
+            else:
+                coords = [[pt[1], pt[0]] for pt in path]
             if len(coords) < 2:
                 continue
             props = {
@@ -564,6 +669,30 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                     "notify": s.notify_enabled,
                 },
             })
+        for o in store.list_outlook(limit=outlook_limit):
+            # future-launch outlook: predicted landing + full simulated path,
+            # on their own toggleable layer
+            if o["land_lat"] is None or o["land_lon"] is None:
+                continue
+            p_max = max(o["probs"].values(), default=0.0)
+            features.append({
+                "type": "Feature",
+                "geometry": {"type": "Point",
+                             "coordinates": [o["land_lon"], o["land_lat"]]},
+                "properties": {
+                    "kind": "outlook", "site_id": o["site_id"],
+                    "site_name": o["site_name"], "launch_time": o["launch_time"],
+                    "eta": o["land_eta"], "radius_km": o["radius_km"],
+                    "p_max": p_max,
+                },
+            })
+            coords = [[pt[1], pt[0]] for pt in o["path"]]
+            if len(coords) >= 2:
+                features.append({
+                    "type": "Feature",
+                    "geometry": {"type": "LineString", "coordinates": coords},
+                    "properties": {"kind": "outlook_path", "site_id": o["site_id"]},
+                })
         return {"type": "FeatureCollection", "features": features}
 
     @app.get("/api/accuracy")
@@ -780,7 +909,8 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
 
 
 def build_server(cfg: Config, store: Store, host: str = "127.0.0.1", port: int = 8080,
-                 config_path: str | Path | None = None):
+                 config_path: str | Path | None = None, outlook_refresh=None,
+                 outlook_status=None):
     """Build a (not-yet-running) ``uvicorn.Server`` for the dashboard, sharing the
     given ``store``. Call ``.run()`` on it to serve - in the main thread for the
     standalone ``tallyho web``, or on a daemon thread inside ``tallyho run`` (the
@@ -791,7 +921,8 @@ def build_server(cfg: Config, store: Store, host: str = "127.0.0.1", port: int =
         raise RuntimeError(
             "the web UI needs uvicorn; install it with: pip install '.[api]'"
         ) from exc
-    app = create_app(cfg, store, config_path=config_path)
+    app = create_app(cfg, store, config_path=config_path,
+                     outlook_refresh=outlook_refresh, outlook_status=outlook_status)
     # Bound graceful shutdown so a lingering SSE stream (an in-flight response)
     # can't hold uvicorn open: after 3 s it's dropped and the generator's
     # `finally` still runs. (timeout_keep_alive governs idle connections between

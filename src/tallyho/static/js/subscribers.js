@@ -1,7 +1,7 @@
 // Watched-location (subscriber) form: add/edit, pick-on-map with a draft
 // pin + radius preview, test-ntfy, and the table's row actions.
 import { $, api, cssVar, status } from "./util.js";
-import { map } from "./map.js";
+import { map, ringLatLngs, ringPolygon } from "./map.js";
 import { setTokenSelect } from "./tokens.js";
 
 // own layer - refreshMap never clears it, so the draft survives map rebuilds
@@ -19,10 +19,13 @@ function setLatLon(lat, lon) {
 function clearDraft() { draftLayer.clearLayers(); draftMarker = null; draftCircle = null; }
 function drawDraft(lat, lon) {
   clearDraft();
-  draftCircle = L.circle([lat, lon], { radius:radiusMeters(), color:cssVar("--accent"),
+  draftCircle = ringPolygon(lat, lon, radiusMeters(), { color:cssVar("--accent"),
     weight:1, dashArray:"5,5", fillOpacity:.06 }).addTo(draftLayer);
   draftMarker = L.marker([lat, lon], { draggable:true }).addTo(draftLayer);
-  draftMarker.on("drag", (e) => { setLatLon(e.latlng.lat, e.latlng.lng); draftCircle.setLatLng(e.latlng); });
+  draftMarker.on("drag", (e) => {
+    setLatLon(e.latlng.lat, e.latlng.lng);
+    draftCircle.setLatLngs(ringLatLngs(e.latlng.lat, e.latlng.lng, radiusMeters()));
+  });
 }
 function setPicking(on) {
   picking = on;
@@ -69,8 +72,8 @@ export function initSubscribers(refreshAll) {
     const lat = parseFloat($("f-lat").value), lon = parseFloat($("f-lon").value);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
     if (!draftMarker) drawDraft(lat, lon);
-    else { draftMarker.setLatLng([lat, lon]); draftCircle.setLatLng([lat, lon]);
-           draftCircle.setRadius(radiusMeters()); }
+    else { draftMarker.setLatLng([lat, lon]);
+           draftCircle.setLatLngs(ringLatLngs(lat, lon, radiusMeters())); }
   }));
 
   $("f-cancel").addEventListener("click", resetForm);

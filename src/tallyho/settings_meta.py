@@ -35,6 +35,8 @@ RESTART_REQUIRED: frozenset[tuple[str | None, str]] = frozenset({
     ("ingest", "reorder_hold_seconds"),     # baked into ReorderBuffer
     ("ingest", "dedup_ttl_seconds"),        # baked into ReorderBuffer
     ("notify", "request_timeout_seconds"),  # captured by HttpNtfySink
+    ("predict", "workers"),                 # pool sized once at PredictWorker.start()
+    ("predict", "pool"),                    # executor built once at PredictWorker.start()
     ("web", "enabled"),                     # server built once at run()
     ("web", "host"),
     ("web", "port"),
@@ -43,6 +45,8 @@ RESTART_REQUIRED: frozenset[tuple[str | None, str]] = frozenset({
     ("dem", "source"),
     ("dem", "download_in_process"),         # downloader thread-start decision
     ("dem", "download_check_seconds"),      # cadence computed before the loop
+    ("dem", "tile_cache_mb"),               # budget read by make_ground_model
+    ("dem", "tile_store"),                  # baked into the model at construction
     ("gfs", "path"),                        # wind source built at App init
     ("gfs", "enabled"),
     ("gfs", "download_in_process"),
@@ -64,6 +68,8 @@ _SPECIAL_KINDS: dict[tuple[str | None, str], str] = {
 _CHOICES: dict[tuple[str | None, str], tuple[str, ...]] = {
     ("profile", "correction_mode"): ("blend", "bias"),
     ("dem", "source"): ("auto", "glo30", "tiles"),
+    ("predict", "pool"): ("threads", "processes"),
+    ("outlook", "pool"): ("threads", "processes"),   # pool built per refresh
 }
 # (min, max) bounds, None = unbounded on that side. Each entry mirrors a hard
 # clamp at the consuming site - validate here so the UI never accepts a value
@@ -71,6 +77,13 @@ _CHOICES: dict[tuple[str | None, str], tuple[str, ...]] = {
 _RANGES: dict[tuple[str | None, str], tuple[float | None, float | None]] = {
     ("dem", "download_workers"): (1, 16),          # clamp in dem.download_dem_tiles
     ("dem", "download_check_seconds"): (30, None),  # clamp in App._dem_loop
+    ("outlook", "horizon_days"): (1, 16),          # GFS forecasts end at f384
+    ("outlook", "notify_probability"): (0, 1),     # a member fraction
+    ("outlook", "gfs_step_hours"): (1, 12),        # bracketing-pair step
+    ("outlook", "workers"): (0, 16),               # clamp in OutlookWorker._predict_all; 0 = auto
+    ("outlook", "max_launches"): (0, None),        # 0 = no cap
+    ("gfs", "download_workers"): (1, 16),          # clamp in download_gfs_cycle
+    ("predict", "workers"): (0, 16),               # clamp in PredictWorker.start; 0 = auto
     # CSS/Leaflet clamp opacity to [0, 1]; validate so the map never gets a
     # value it would silently reinterpret
     **{("colors", f.name): (0, 1) for f in fields(Config().colors)

@@ -156,6 +156,16 @@ def _cmd_run(cfg, config_path) -> int:  # pragma: no cover - needs network
     if cfg is None:
         return 1
     app = App(cfg, config_path=config_path)
+    # `docker stop` / compose down send SIGTERM, and in the container we are
+    # PID 1 (the entrypoint execs us), where a signal with no handler is
+    # ignored rather than fatal - Docker then waited out its 10 s grace
+    # period and SIGKILLed us (exit 137, nothing logged). Route it through
+    # the same KeyboardInterrupt path SIGINT / the settings-restart use.
+    import signal
+
+    def _terminate(signum, frame):  # pragma: no cover - signal delivery
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _terminate)
     app.run()
     return 0
 

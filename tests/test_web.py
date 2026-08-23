@@ -632,9 +632,10 @@ def test_map_track_extends_to_live_fix(client):
 
 def test_map_path_starts_at_live_fix(client):
     """The stored predicted path starts where the sonde was at prediction
-    time; by the next map refresh the sonde has moved on. The path feature's
-    first vertex must be replaced with the marker position so the dashed line
-    connects to the balloon (replaced, not prepended - no doubling back)."""
+    time; by the next map refresh the sonde has moved on. The already-flown
+    part (here just the stale first vertex, the point nearest the sonde) is
+    trimmed and the line anchored at the marker, so the dashed line connects
+    to the balloon without doubling back."""
     store = client.store
     _seed_flight_pred_alert(store)  # S1's live fix is (45.1, 7.2)
     store.save_prediction(Prediction(
@@ -650,6 +651,30 @@ def test_map_path_starts_at_live_fix(client):
     coords = path["geometry"]["coordinates"]
     assert coords[0] == [7.2, 45.1]  # stale start replaced by the live fix
     assert coords[1:] == [[7.4, 45.3], [7.6, 45.5]]
+
+
+def test_map_path_trims_flown_points(client):
+    """A fast sonde overtakes several stored path points between prediction
+    runs. Anchoring the marker to the stale head used to draw a V doubling
+    back to points already behind the sonde; instead everything up to the
+    point nearest the sonde (by ground distance + altitude) is trimmed."""
+    store = client.store
+    _seed_flight_pred_alert(store)  # S1's live fix is (45.1, 7.2) at 8000 m
+    store.save_prediction(Prediction(
+        serial="S1", launch_day=date(2026, 6, 7),
+        predicted_at=datetime(2026, 6, 7, 0, 12, tzinfo=timezone.utc),
+        land_lat=45.5, land_lon=7.6,
+        land_eta=datetime(2026, 6, 7, 0, 40, tzinfo=timezone.utc),
+        source=PredictionSource.MEASURED, uncertainty_radius_km=2.5,
+        path=[(44.9, 6.9, 12000.0), (45.0, 7.05, 10000.0),
+              (45.09, 7.19, 8100.0),  # nearest to the sonde - already passed
+              (45.3, 7.4, 4000.0), (45.5, 7.6, 200.0)]))
+
+    fc = client.get("/api/map").json()
+    path = [f for f in fc["features"] if f["properties"]["kind"] == "path"][0]
+    coords = path["geometry"]["coordinates"]
+    # flown-past points gone; the line leaves the marker forward only
+    assert coords == [[7.2, 45.1], [7.4, 45.3], [7.6, 45.5]]
 
 
 def test_accuracy_endpoint(client):
@@ -952,3 +977,180 @@ def test_events_fastapi_ping_keepalive(monkeypatch):
     finally:
         store.close()
     assert ": ping" in body
+
+
+# ---- future-launch outlook --------------------------------------------------
+
+def _seed_outlook(store, probs=None):
+    from datetime import timedelta
+    now = datetime.now(timezone.utc)
+    launch = now + timedelta(hours=12)
+    store.replace_outlook([{
+        "site_id": "94120", "site_name": "Testville",
+        "site_lat": 45.0, "site_lon": 7.0, "launch_time": launch,
+        "land_lat": 45.1, "land_lon": 7.4,
+        "land_eta": launch + timedelta(hours=2), "radius_km": 25.0,
+        "burst_lat": 45.05, "burst_lon": 7.2, "burst_alt": 30000.0,
+        "path": [[45.0, 7.0, 0.0], [45.05, 7.2, 30000.0], [45.1, 7.4, 0.0]],
+        "probs": probs or {}, "n_members": 6,
+        "gfs_cycle": now - timedelta(hours=6), "computed_at": now}])
+
+
+def test_api_outlook_resolves_subscriber_names(client):
+    sid = client.store.add_subscriber(Subscriber(
+        name="alice", lat=45.0, lon=7.3, radius_km=100.0,
+        ntfy_server="https://ntfy.sh", ntfy_topic="alice"))
+    _seed_outlook(client.store, probs={sid: 0.42})
+    data = client.get("/api/outlook").json()
+    assert data["busy"] is False            # no worker wired = never busy
+    assert data["progress"] is None
+    assert data["total"] == 1               # sites, not launches
+    assert data["gfs_cycle"] and data["computed_at"]   # uniform per refresh
+    [site] = data["sites"]
+    assert site["site_id"] == "94120" and site["site_name"] == "Testville"
+    assert site["site_lat"] == 45.0 and site["site_lon"] == 7.0
+    assert site["n_launches"] == 1 and site["p_max"] == 0.42
+    [r] = site["rows"]
+    assert r["probs"] == [{"id": sid, "name": "alice", "p": 0.42}]
+    assert r["p_max"] == 0.42
+    assert "path" not in r                      # the map carries trajectories
+    assert "site_id" not in r                   # site fields live on the group
+    assert r["launch_time"] and r["land_eta"]
+
+
+def _seed_outlook_many(store, n):
+    """n outlook rows an hour apart (soonest first: S0, S1, ...)."""
+    from datetime import timedelta
+    now = datetime.now(timezone.utc)
+    store.replace_outlook([{
+        "site_id": f"S{i}", "site_name": f"Site {i}",
+        "site_lat": 45.0, "site_lon": 7.0,
+        "launch_time": now + timedelta(hours=i + 1),
+        "land_lat": 45.1, "land_lon": 7.4,
+        "land_eta": now + timedelta(hours=i + 3), "radius_km": 25.0,
+        "path": [[45.0, 7.0, 0.0], [45.05, 7.2, 30000.0], [45.1, 7.4, 0.0]],
+        "probs": {}, "n_members": 6,
+        "gfs_cycle": now, "computed_at": now} for i in range(n)])
+
+
+def _seed_outlook_sites(store):
+    """Three sites with interleaved launches (soonest first: B +1h, C +2h,
+    A +3h; B's +6h row is later than everything on C and A's first, so any
+    time-interleave or group split shows immediately)."""
+    from datetime import timedelta
+    now = datetime.now(timezone.utc)
+    store.replace_outlook([{
+        "site_id": sid, "site_name": f"Site {sid}",
+        "site_lat": 45.0, "site_lon": 7.0,
+        "launch_time": now + timedelta(hours=h),
+        "land_lat": 45.1, "land_lon": 7.4,
+        "land_eta": now + timedelta(hours=h + 2), "radius_km": 25.0,
+        "path": [[45.0, 7.0, 0.0], [45.1, 7.4, 0.0]],
+        "probs": {}, "n_members": 6,
+        "gfs_cycle": now, "computed_at": now}
+        for sid, h in [("A", 3), ("A", 5), ("B", 1), ("B", 6), ("C", 2)]])
+
+
+def test_api_outlook_pages_by_site(client):
+    # a wide watch area can hold thousands of launches - the table ships a
+    # page of complete *sites* at a time (soonest launch first), so groups
+    # never split across pages
+    _seed_outlook_sites(client.store)
+    data = client.get("/api/outlook?limit=2").json()
+    assert data["total"] == 3 and data["limit"] == 2 and data["offset"] == 0
+    assert [s["site_id"] for s in data["sites"]] == ["B", "C"]
+    assert [s["n_launches"] for s in data["sites"]] == [2, 1]   # B whole
+    b = data["sites"][0]["rows"]
+    assert b[0]["launch_time"] < b[1]["launch_time"]
+    last = client.get("/api/outlook?limit=2&offset=2").json()
+    assert [s["site_id"] for s in last["sites"]] == ["A"]
+    assert last["sites"][0]["n_launches"] == 2
+    assert client.get("/api/outlook").json()["limit"] == 5      # default
+
+
+def test_api_map_includes_outlook_features(client):
+    _seed_outlook(client.store)
+    fc = client.get("/api/map").json()
+    kinds = {}
+    for f in fc["features"]:
+        kinds.setdefault(f["properties"]["kind"], []).append(f)
+    assert len(kinds["outlook"]) == 1
+    o = kinds["outlook"][0]
+    assert o["geometry"]["coordinates"] == [7.4, 45.1]   # [lon, lat]
+    assert o["properties"]["site_name"] == "Testville"
+    assert o["properties"]["radius_km"] == 25.0
+    path = kinds["outlook_path"][0]
+    assert path["geometry"]["type"] == "LineString"
+    assert path["geometry"]["coordinates"][0] == [7.0, 45.0]
+
+
+def test_api_map_caps_outlook_features(client):
+    # thousands of outlook polylines would swamp Leaflet - the map ships only
+    # the soonest N launches
+    _seed_outlook_many(client.store, 5)
+    fc = client.get("/api/map?outlook_limit=2").json()
+    kinds = {}
+    for f in fc["features"]:
+        kinds.setdefault(f["properties"]["kind"], []).append(f)
+    assert [o["properties"]["site_id"] for o in kinds["outlook"]] == ["S0", "S1"]
+    assert len(kinds["outlook_path"]) == 2
+
+
+def test_api_outlook_refresh_calls_daemon_callback():
+    calls = []
+    cfg = Config()
+    cfg.outlook.enabled = True
+    store = Store(":memory:")
+    try:
+        c = TestClient(create_app(cfg, store, outlook_refresh=lambda: calls.append(1)))
+        c.store = store
+        login(c, store)
+        r = c.post("/api/outlook/refresh")
+        assert r.status_code == 200
+        assert r.json() == {"requested": True, "busy": True}
+        assert calls == [1]
+    finally:
+        store.close()
+
+
+def test_api_outlook_refresh_noops_while_busy():
+    calls = []
+    cfg = Config()
+    cfg.outlook.enabled = True
+    store = Store(":memory:")
+    try:
+        c = TestClient(create_app(cfg, store,
+                                  outlook_refresh=lambda: calls.append(1),
+                                  outlook_status=lambda: {
+                                      "busy": True,
+                                      "progress": {"stage": "predict",
+                                                   "done": 3, "total": 12}}))
+        c.store = store
+        login(c, store)
+        r = c.post("/api/outlook/refresh")
+        assert r.status_code == 200
+        assert r.json() == {"requested": False, "busy": True}
+        assert calls == []                       # in-flight refresh: no re-kick
+        got = c.get("/api/outlook").json()
+        assert got["busy"] is True               # button disabled
+        # the stage tag passes straight through to the dashboard
+        assert got["progress"] == {"stage": "predict", "done": 3, "total": 12}
+    finally:
+        store.close()
+
+
+def test_api_outlook_refresh_rejects_disabled_and_standalone(client):
+    # client fixture: outlook disabled, no callback wired
+    r = client.post("/api/outlook/refresh")
+    assert r.status_code == 409 and "disabled" in r.json()["detail"]
+    cfg = Config()
+    cfg.outlook.enabled = True
+    store = Store(":memory:")
+    try:
+        c = TestClient(create_app(cfg, store))       # enabled, but no worker
+        c.store = store
+        login(c, store)
+        r = c.post("/api/outlook/refresh")
+        assert r.status_code == 409 and "daemon" in r.json()["detail"]
+    finally:
+        store.close()

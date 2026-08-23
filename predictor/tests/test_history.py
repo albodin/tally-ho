@@ -1,10 +1,12 @@
 """Tests for the SondeHub historical corpus (recovered flights + archive)."""
 
+import gzip
 import json
 from datetime import datetime, timedelta, timezone
 
-from windfall.history import (CorpusFlight, download_corpus, fetch_corpus_winds,
-                              flight_extent, iter_corpus, plan_wind_cycles)
+from windfall.history import (CorpusFlight, decode_json_body, download_corpus,
+                              fetch_corpus_winds, flight_extent, iter_corpus,
+                              plan_wind_cycles)
 
 
 def _report(serial, recovered=True, lat=47.5, lon=19.3):
@@ -16,6 +18,15 @@ def _report(serial, recovered=True, lat=47.5, lon=19.3):
 def _frames(serial, n=3):
     return [{"serial": serial, "lat": 47.0 + i * 0.01, "lon": 19.0, "alt": 1000.0 * i,
              "datetime": f"2026-06-08T10:0{i}:00.000000Z"} for i in range(n)]
+
+
+def test_decode_json_body_plain_and_gzipped():
+    # SondeHub's live /sonde export started coming back gzip-compressed
+    # (2026-08); both encodings must parse to the same frames.
+    frames = _frames("W1234567")
+    raw = json.dumps(frames).encode()
+    assert decode_json_body(raw) == frames
+    assert decode_json_body(gzip.compress(raw)) == frames
 
 
 def test_download_corpus_saves_and_caches(tmp_path):

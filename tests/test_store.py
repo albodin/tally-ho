@@ -1,7 +1,7 @@
 """Tests for SQLite persistence."""
 
 import dataclasses
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -548,3 +548,209 @@ def test_ntfy_token_ref_counting(store):
         ntfy_token_ref="home"))
     assert store.ntfy_token_refs("home") == 1
     assert store.list_ntfy_tokens()[0]["refs"] == 1
+
+
+# ---- future-launch outlook --------------------------------------------------
+
+def _outlook_row(site_id="94120", hours_ahead=12.0, probs=None):
+    now = datetime.now(timezone.utc)
+    launch = now + timedelta(hours=hours_ahead)
+    return {"site_id": site_id, "site_name": "Testville",
+            "site_lat": 45.0, "site_lon": 7.0, "launch_time": launch,
+            "land_lat": 45.1, "land_lon": 7.4,
+            "land_eta": launch + timedelta(hours=2), "radius_km": 25.0,
+            "burst_lat": 45.05, "burst_lon": 7.2, "burst_alt": 30000.0,
+            "path": [[45.0, 7.0, 0.0], [45.1, 7.4, 0.0]],
+            "probs": probs or {1: 0.4}, "n_members": 6,
+            "gfs_cycle": now - timedelta(hours=6), "computed_at": now}
+
+
+def test_outlook_replace_and_list(store):
+    events = []
+    store.on_change = events.append
+    store.replace_outlook([_outlook_row(hours_ahead=6.0),
+                           _outlook_row(hours_ahead=18.0)])
+    assert "outlook" in events
+    rows = store.list_outlook()
+    assert len(rows) == 2
+    r = rows[0]
+    assert r["probs"] == {1: 0.4}                     # int keys back from JSON
+    assert r["path"] == [[45.0, 7.0, 0.0], [45.1, 7.4, 0.0]]
+    assert r["launch_time"].tzinfo is not None
+    # wholesale replace: the old horizon is gone, one transaction
+    store.replace_outlook([_outlook_row(site_id="other", hours_ahead=30.0)])
+    rows = store.list_outlook()
+    assert [r["site_id"] for r in rows] == ["other"]
+
+
+def test_outlook_list_drops_past_launches(store):
+    store.replace_outlook([_outlook_row(hours_ahead=-3.0),   # already launched
+                           _outlook_row(hours_ahead=3.0)])
+    rows = store.list_outlook()
+    assert len(rows) == 1 and rows[0]["launch_time"] > datetime.now(timezone.utc)
+    # a recent launch inside the grace window is kept
+    assert len(store.list_outlook(include_past_hours=6.0)) == 2
+
+
+def test_outlook_list_pages_and_counts(store):
+    store.replace_outlook([_outlook_row(site_id=f"S{i}", hours_ahead=float(i + 1))
+                           for i in range(5)])
+    assert store.count_outlook() == 5
+    page = store.list_outlook(limit=2, offset=2)
+    assert [r["site_id"] for r in page] == ["S2", "S3"]   # soonest first
+    assert store.list_outlook(limit=2, offset=4)[0]["site_id"] == "S4"
+    # the count honours the same already-launched cutoff as the listing
+    store.replace_outlook([_outlook_row(hours_ahead=-3.0),
+                           _outlook_row(site_id="up", hours_ahead=3.0)])
+    assert store.count_outlook() == 1
+    assert store.count_outlook(include_past_hours=6.0) == 2
+
+
+def _seed_outlook_sites(store):
+    """Three sites with interleaved launch times - soonest-launch order is
+    B (+2h), C (+3h), A (+5h), and B's +7h row falls between other sites'
+    launches so any time-interleave or group split shows immediately."""
+    store.replace_outlook([_outlook_row(site_id="A", hours_ahead=5.0),
+                           _outlook_row(site_id="A", hours_ahead=9.0),
+                           _outlook_row(site_id="B", hours_ahead=2.0),
+                           _outlook_row(site_id="B", hours_ahead=7.0),
+                           _outlook_row(site_id="C", hours_ahead=3.0)])
+
+
+def test_outlook_grouped_orders_sites_by_soonest(store):
+    _seed_outlook_sites(store)
+    groups = store.list_outlook_grouped()
+    assert [g["site_id"] for g in groups] == ["B", "C", "A"]
+    assert [len(g["rows"]) for g in groups] == [2, 1, 2]
+    assert groups[0]["site_name"] == "Testville"
+    b = groups[0]["rows"]
+    assert b[0]["launch_time"] < b[1]["launch_time"]  # chronological in-site
+    # rows come decoded exactly like list_outlook's
+    assert b[0]["probs"] == {1: 0.4}
+    assert b[0]["launch_time"].tzinfo is not None
+
+
+def test_outlook_grouped_pages_whole_sites(store):
+    _seed_outlook_sites(store)
+    assert store.count_outlook_sites() == 3
+    page = store.list_outlook_grouped(limit=2)
+    assert [g["site_id"] for g in page] == ["B", "C"]
+    assert [len(g["rows"]) for g in page] == [2, 1]    # B whole, no split
+    rest = store.list_outlook_grouped(limit=2, offset=2)
+    assert [g["site_id"] for g in rest] == ["A"]
+    assert len(rest[0]["rows"]) == 2
+
+
+def test_outlook_grouped_cutoff_and_ties(store):
+    b = _outlook_row(site_id="b", hours_ahead=2.0)
+    a = _outlook_row(site_id="a", hours_ahead=2.0)
+    a["launch_time"] = b["launch_time"]     # exact synoptic-hour tie
+    store.replace_outlook([_outlook_row(site_id="gone", hours_ahead=-3.0),
+                           _outlook_row(site_id="mixed", hours_ahead=-2.0),
+                           _outlook_row(site_id="mixed", hours_ahead=4.0),
+                           b, a])
+    groups = store.list_outlook_grouped()
+    # the past-only site vanishes; "mixed" orders by its soonest *upcoming*
+    # launch; the identical +2h next launches tie-break by site_id
+    assert [g["site_id"] for g in groups] == ["a", "b", "mixed"]
+    # the kept mixed site drops its already-launched row
+    assert [len(g["rows"]) for g in groups] == [1, 1, 1]
+    assert store.count_outlook_sites() == 3
+    assert store.count_outlook_sites(include_past_hours=6.0) == 4
+
+
+def test_migration_v2_to_v3_adds_outlook(tmp_path):
+    path = tmp_path / "tally.db"
+    s = Store(path)
+    s.close()
+    # rewind the file to v2 (pre-outlook)
+    import sqlite3
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE outlook")
+    conn.execute("PRAGMA user_version = 2")
+    conn.commit()
+    conn.close()
+    s = Store(path)                                   # reopens + migrates
+    s.replace_outlook([_outlook_row()])
+    assert len(s.list_outlook()) == 1
+    s.close()
+
+
+def test_launch_sites_groups_and_thresholds(store):
+    for i in range(4):
+        store.upsert_flight({"serial": f"A{i}", "launch_day": f"2026-07-{10+i:02d}",
+                             "state": "LANDED", "launch_lat": 45.02,
+                             "launch_lon": 7.01, "type": "RS41"})
+    store.upsert_flight({"serial": "B0", "launch_day": "2026-07-10",
+                         "state": "LANDED", "launch_lat": 46.5,
+                         "launch_lon": 8.0, "type": "RS41"})
+    sites = store.launch_sites(min_flights=4)
+    assert len(sites) == 1                            # the lone launch is noise
+    assert sites[0]["lat"] == pytest.approx(45.02)
+    assert sites[0]["n"] == 4
+    assert len(store.launch_sites(min_flights=1)) == 2
+
+
+def test_clear_alerts_keeps_future_outlook_dedup(store):
+    now = datetime.now(timezone.utc)
+    future_day = (now + timedelta(days=1)).date()
+    past_day = (now - timedelta(days=30)).date()
+    store.record_alert(subscriber_id=1, serial="94120@23:15",
+                       launch_day=future_day, alert_type=AlertType.OUTLOOK,
+                       distance_km=10.0, land_lat=45.1, land_lon=7.4, sent_at=now)
+    store.record_alert(subscriber_id=1, serial="94120@23:15",
+                       launch_day=past_day, alert_type=AlertType.OUTLOOK,
+                       distance_km=10.0, land_lat=45.1, land_lon=7.4, sent_at=now)
+    assert store.clear_alerts() == 1                  # only the past one goes
+    # the future launch's de-dup row survived: no re-send
+    assert store.record_alert(subscriber_id=1, serial="94120@23:15",
+                              launch_day=future_day, alert_type=AlertType.OUTLOOK,
+                              distance_km=10.0, land_lat=45.1, land_lon=7.4,
+                              sent_at=now) is False
+
+
+def test_coalesce_defers_commits_and_pings_without_locking(store):
+    import threading
+
+    pings = []
+    store.on_change = pings.append
+    day = date(2026, 6, 7)
+    row = {
+        "serial": "C1", "launch_day": day.isoformat(), "type": "RS41",
+        "state": "ASCENT", "first_seen": None, "last_seen": None,
+        "launch_lat": 45.0, "launch_lon": 7.0, "burst_alt": None,
+        "max_alt": 5000.0, "last_lat": 45.1, "last_lon": 7.1, "last_alt": 5000.0,
+    }
+    with store.coalesce():
+        for i in range(50):
+            store.upsert_flight(row)
+            store.append_track_point("C1", day, float(i), 45.0, 7.0, 5000.0)
+        assert pings == []                     # deferred, like batch()...
+        # ...but unlike batch(), the store lock is free mid-coalesce: a
+        # concurrent reader completes instead of blocking until exit
+        done = threading.Event()
+        t = threading.Thread(
+            target=lambda: (store.list_subscribers(), done.set()), daemon=True)
+        t.start()
+        t.join(timeout=2.0)
+        assert done.is_set()
+    assert pings == ["flights"]                # one ping per name at exit
+    assert len(store.track_for("C1", day)) == 50
+
+
+def test_batch_nests_inside_coalesce(store):
+    pings = []
+    store.on_change = pings.append
+    day = date(2026, 6, 7)
+    row = {
+        "serial": "C2", "launch_day": day.isoformat(), "type": "RS41",
+        "state": "ASCENT", "first_seen": None, "last_seen": None,
+        "launch_lat": 45.0, "launch_lon": 7.0, "burst_alt": None,
+        "max_alt": 5000.0, "last_lat": 45.1, "last_lon": 7.1, "last_alt": 5000.0,
+    }
+    with store.coalesce():
+        with store.batch():
+            store.upsert_flight(row)
+        assert pings == []       # the inner batch defers to the outer coalesce
+    assert pings == ["flights"]
+    assert store.get_flight("C2", day) is not None

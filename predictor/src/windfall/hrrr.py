@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -30,18 +31,24 @@ from pathlib import Path
 
 import numpy as np
 
+from . import mmstore
 from .config import Config
 from .gfs import (
+    HERBIE_SOURCES,
     CubePairWind,
     GFSWindSource,
     GribFileInfo,
     VarGrid,
     WindCube,
+    _CubeCache,
     assemble_cube,
     build_profile_from_levels,
     make_gfs_source,
+    promote_staged,
     scan_inventory,
     select_bracketing,
+    staged_target,
+    staging_dir,
 )
 from .profile import FlightProfile
 
@@ -140,9 +147,15 @@ class LambertGrid:
         return (slice(i0, i1), slice(j0, j1))
 
 
+# The operational HRRR CONUS grid (wrfprs): fixed since 2016, and what
+# LambertGrid._DEFAULTS describes. Used to pre-check coverage without opening
+# any file.
+_HRRR_NX, _HRRR_NY = 1799, 1059
+
+
 # ---- HRRR source -------------------------------------------------------------
 
-class HerbieHRRRSource(GFSWindSource):
+class HerbieHRRRSource(_CubeCache, GFSWindSource):
     """Read downloaded HRRR prs GRIB and serve the 4-D interpolating wind field.
 
     Same shape as :class:`~windfall.gfs.HerbieGFSSource` - filename inventory,
@@ -152,14 +165,39 @@ class HerbieHRRRSource(GFSWindSource):
     (lazy import); degrades to None so the caller falls back to GFS/measured."""
 
     _INVENTORY_TTL_S = 60.0
-    _CUBE_CACHE_MAX = 6      # windows are ~50-100 MB each
+    # Lease-by-use lifetime like HerbieGFSSource: hits re-stamp, untouched
+    # cubes unload after the TTL. The backstop stays small because full-CONUS
+    # windows are ~50-100 MB each.
+    _CUBE_TTL_S = 900.0
+    _CUBE_CACHE_MAX = 6
+    _ABSENT_MAX = 4096       # (file, bucket) marks are just dict keys
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.path = Path(cfg.hrrr.path)
-        self._cubes: dict[tuple, WindCube | None] = {}
+        # Shared by the host app's prediction worker pool - see _CubeCache
+        # for the per-key load dedup (and why the absent marks matter for the
+        # small HRRR cache). The inventory scan gets its own lock so a cheap
+        # filename listing is never queued behind cube bookkeeping.
+        self._init_cube_cache()
         self._inv: list[GribFileInfo] = []
         self._inv_at: float | None = None
+        self._inv_lock = threading.Lock()
+        # canonical CONUS grid, for covers() - files' own attrs still rule
+        # what actually gets windowed at load
+        self._grid_hint = LambertGrid.from_attrs({}, nx=_HRRR_NX, ny=_HRRR_NY)
+
+    def covers(self, lat: float, lon: float) -> bool:
+        """Whether (lat, lon)'s window can intersect the CONUS grid - pure
+        math on the canonical projection, no file open. Gates every lookup:
+        without it, each flight outside CONUS (any European sonde) pays full
+        cfgrib header scans per variable per new cycle file just to learn the
+        window is empty, and logs a warning for each."""
+        try:
+            ysl, xsl = self._grid_hint.window(lat, lon, self.cfg.hrrr.window_deg)
+        except Exception:  # projection blows up only far off-grid (polar caps)
+            return False
+        return ysl.start < ysl.stop and xsl.start < xsl.stop
 
     # ---- public API --------------------------------------------------------
     def profile_at(self, lat: float, lon: float, when: datetime) -> FlightProfile | None:  # pragma: no cover - needs GRIB
@@ -189,14 +227,19 @@ class HerbieHRRRSource(GFSWindSource):
 
     # ---- internals ----------------------------------------------------------
     def _inventory(self) -> list[GribFileInfo]:
-        now = time.monotonic()
-        if self._inv_at is not None and now - self._inv_at < self._INVENTORY_TTL_S:
+        with self._inv_lock:
+            now = time.monotonic()
+            if self._inv_at is not None and now - self._inv_at < self._INVENTORY_TTL_S:
+                return self._inv
+            self._inv = scan_inventory(self.path)
+            self._inv_at = now
             return self._inv
-        self._inv = scan_inventory(self.path)
-        self._inv_at = now
-        return self._inv
 
     def _pair(self, when: datetime, lat: float, lon: float) -> CubePairWind | None:  # pragma: no cover - needs GRIB
+        if not self.covers(lat, lon):
+            log.debug("(%.2f, %.2f) is outside the HRRR grid; using fallback winds",
+                      lat, lon)
+            return None
         sel = select_bracketing(self._inventory(), when,
                                 self.cfg.hrrr.publication_latency_hours)
         if sel is None:
@@ -207,38 +250,41 @@ class HerbieHRRRSource(GFSWindSource):
             return None
         return CubePairWind(a, b, t0=when)
 
-    def _cube(self, info: GribFileInfo, lat: float, lon: float) -> WindCube | None:  # pragma: no cover - needs GRIB
+    def _cube(self, info: GribFileInfo, lat: float, lon: float) -> WindCube | None:
         # window-bucketed cache: flights within the same ~1° share a cube, and
         # the window half-width (≥3°) dwarfs any drift across the bucket
         key = (info.path, round(lat), round(lon))
-        if key in self._cubes:
-            return self._cubes[key]
-        cube = None
+        return self._cached_cube(key, lambda: self._load_cube(info, lat, lon))
+
+    def _load_cube(self, info: GribFileInfo, lat: float,
+                   lon: float) -> WindCube | None:  # pragma: no cover - needs GRIB
+        """One windowed cube read from GRIB. Runs outside the cache lock (see
+        _CubeCache), so distinct files/buckets scan concurrently - bounded by
+        DECODE_GATE, since each read materialises the full-CONUS grids before
+        windowing."""
         try:
             import xarray as xr
         except ImportError:
             log.warning("xarray/cfgrib not installed; HRRR source disabled")
-            self._cubes[key] = None
             return None
         try:
-            grids: dict[str, VarGrid | None] = {}
-            proj = None
-            for short in ("u", "v", "gh", "t"):
-                got = self._read_var(xr, info.path, short, lat, lon)
-                if got is None:
-                    grids[short] = None
-                    continue
-                grids[short], grid = got
-                proj = proj or grid.proj
-            cube = assemble_cube(info.valid_time, proj=proj, **grids)
+            with mmstore.DECODE_GATE:
+                grids: dict[str, VarGrid | None] = {}
+                proj = None
+                for short in ("u", "v", "gh", "t"):
+                    got = self._read_var(xr, info.path, short, lat, lon)
+                    if got is None:
+                        grids[short] = None
+                        continue
+                    grids[short], grid = got
+                    proj = proj or grid.proj
+                cube = assemble_cube(info.valid_time, proj=proj, **grids)
             if cube is None:
                 log.warning("HRRR file %s has no usable wind levels", info.path)
+            return cube
         except Exception:
             log.exception("failed to load HRRR cube from %s", info.path)
-        while len(self._cubes) >= self._CUBE_CACHE_MAX:
-            self._cubes.pop(next(iter(self._cubes)))   # FIFO, keep recent cubes
-        self._cubes[key] = cube
-        return cube
+            return None
 
     def _read_var(self, xr, path: str, short: str, lat: float, lon: float):  # pragma: no cover - needs GRIB
         """One variable's (level, y, x) window around (lat, lon), plus the
@@ -393,7 +439,8 @@ def download_hrrr_cycle(
     if run_date is None:
         try:  # pragma: no cover - needs network + herbie
             run_date = HerbieLatest(
-                model="hrrr", product="prs", fxx=0, save_dir=str(dest)
+                model="hrrr", product="prs", fxx=0, save_dir=str(dest),
+                priority=HERBIE_SOURCES,
             ).date
         except Exception:
             log.exception("failed to find latest HRRR cycle; skipping HRRR download")
@@ -403,21 +450,29 @@ def download_hrrr_cycle(
     out = []
     for fh in fxx:  # pragma: no cover - needs network + herbie
         try:
+            # staged + promoted like download_gfs_cycle: readers never see a
+            # file Herbie is still streaming byte ranges into
             h = Herbie(run_date, model="hrrr", product="prs", fxx=fh,
-                       save_dir=str(dest))
+                       save_dir=str(staging_dir(dest)),
+                       priority=HERBIE_SOURCES)
             if h.idx is None:
                 # Cycle files publish sequentially; later fxx lag f00 by
                 # minutes, and subset downloads need the .idx sidecar.
                 log.info("HRRR fxx=%dh not published yet; skipping until next poll", fh)
                 continue
-            local = h.download(levels)
+            final = staged_target(h, levels, dest)
+            if final is not None and final.exists():
+                out.append(final)     # this cycle hour is already promoted
+                continue
+            local = promote_staged(h.download(levels, overwrite=True), dest)
             log.info("downloaded HRRR fxx=%dh -> %s", fh, local)
             out.append(local)
         except Exception:
             log.exception("failed to download HRRR fxx=%dh", fh)
     if out and not pinned:  # pragma: no cover - needs network + herbie
-        from .gfs import prune_grib_cache
+        from .gfs import prune_grib_cache, prune_staging
         prune_grib_cache(dest, cfg.hrrr.keep_hours)
+        prune_staging(dest, cfg.hrrr.keep_hours)
     return out
 
 

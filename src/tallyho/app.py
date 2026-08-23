@@ -22,9 +22,11 @@ from .geofence import build_capture_roi, in_capture_roi
 from windfall.geo import haversine_km
 from windfall.gfs import download_gfs_cycle
 from windfall.hrrr import download_hrrr_cycle, make_wind_source
-from .ingest import SondeHubStream, TelemetryProcessor
+from .ingest import DropOldestQueue, SondeHubStream, TelemetryProcessor, raw_in_scope
 from .models import Frame, FlightState
 from .notify import AlertManager, HttpNtfySink, NtfySink
+from .outlook import OutlookWorker
+from .predict_worker import PredictWorker
 from windfall.predictor import GFSWindSource, Predictor
 from .store import Store
 from windfall.tracker import FlightTracker, TrackerEvent
@@ -41,6 +43,11 @@ _RECOVERY_HOLD_MAX_SECONDS = 1800.0
 # silence timeouts would misread queued-but-unprocessed flights as silent.
 _INGEST_BACKLOG_SHED = 5_000
 
+# Forget a serial's reorder-buffer state (and process its held tail frames)
+# after this long without an arrival - flights last hours, so anything quiet
+# this long is done transmitting or long out of scope.
+_REORDER_IDLE_EVICT_SECONDS = 900.0
+
 
 class App:
     def __init__(
@@ -51,6 +58,8 @@ class App:
         gfs_source: GFSWindSource | None = None,
         config_path: str | Path | None = None,
         backfill_fetch_fn=None,
+        outlook_sites_fn=None,
+        outlook_source_factory=None,
     ):
         self.cfg = cfg
         # the config.toml behind cfg; the in-app web UI's settings editor
@@ -65,6 +74,11 @@ class App:
         # treated as a fresh launch (which would move the launch marker to the
         # sonde's current position and lose state/profile).
         self.tracker.load_active()
+        # Snapshot of the tracker's serials for the MQTT-thread ingest gate
+        # (raw_in_scope): rebuilt after any batch/sweep that can change the
+        # tracked set, read lock-free on the stream thread (atomic reference).
+        # Slightly stale is fine - the consumer-side gate is the authority.
+        self._tracked_serials: frozenset = self.tracker.active_serials()
         # Read GFS from the local cache (filled by the in-app downloader thread
         # or a standalone run of scripts/gfs_download.py) unless one is injected.
         self.predictor = Predictor(
@@ -77,6 +91,15 @@ class App:
         self.alerts = AlertManager(cfg, self.store, sink or HttpNtfySink(
             timeout=cfg.notify.request_timeout_seconds,
             token_lookup=self.store.get_ntfy_token))
+        # Prediction offload: in live runs (run()) the predictor executes on a
+        # pool of worker threads (predict.workers) so heavy events can't starve
+        # frame ingest, and one slow prediction can't queue every other
+        # flight's behind it; requests coalesce per flight, results are applied
+        # on the consumer thread by apply_predictions(). Until start(),
+        # requests compute inline - tests and replay stay deterministic. See
+        # predict_worker.py.
+        self._predict = PredictWorker(
+            lambda snap, now=None: self.predictor.predict_for_flight(snap, now=now))
         self.last_frame_at: datetime | None = None
         self._subscribers = []
         self._capture_box = None
@@ -96,15 +119,27 @@ class App:
         self._backfill_buffer: dict[str, list[Frame]] = {}
         self._recovery_requested: set[tuple] = set()
         self._recovery_pending: dict[str, datetime] = {}   # serial → requested at
+        # Future-launch outlook: ensemble runs for the next horizon_days of
+        # scheduled launches, computed on a worker thread, applied on this
+        # thread - see apply_outlook(). Its extended-horizon GFS files come
+        # from _outlook_gfs_loop, sharing the live cache dir (product-scoped).
+        self._outlook = OutlookWorker(cfg, self.store,
+                                      sites_fetch_fn=outlook_sites_fn,
+                                      source_factory=outlook_source_factory)
         self._gfs_stop = threading.Event()
         # ROI-change wake-ups: a new/moved location kicks the ROI-dependent
         # downloaders immediately instead of waiting out their cadences (GFS
         # sleeps 6 h between passes; HRRR is full-CONUS and needs no kick).
         self._gfs_kick = threading.Event()
         self._dem_kick = threading.Event()
+        self._outlook_dl_kick = threading.Event()
+        # (files done, total) while the outlook GFS downloader is mid-pass,
+        # else None. outlook-gfs-thread write; racy web-thread reads fine.
+        self._outlook_dl_progress: tuple[int, int] | None = None
         self._gfs_thread: threading.Thread | None = None
         self._hrrr_thread: threading.Thread | None = None
         self._dem_thread: threading.Thread | None = None
+        self._outlook_thread: threading.Thread | None = None
         # tiles known absent upstream (ocean squares 404) - asked at most once
         # per process, not once per check pass
         self._dem_absent: set[str] = set()
@@ -125,7 +160,11 @@ class App:
             # and terrain within minutes, not a download cadence later.
             self._gfs_kick.set()
             self._dem_kick.set()
+            self._outlook_dl_kick.set()
+            # circles changed → every stored outlook probability is stale
+            self._outlook.request_refresh(self._subscribers)
         self._drop_outside_roi()
+        self._tracked_serials = self.tracker.active_serials()
 
     def _drop_outside_roi(self) -> None:
         """Stop tracking flights whose last known position is outside the
@@ -149,6 +188,7 @@ class App:
     def on_frames(self, frames: list[Frame]) -> None:
         for f in frames:
             self.process_frame(f)
+        self._tracked_serials = self.tracker.active_serials()
 
     def process_frame(self, frame: Frame) -> None:
         self.last_frame_at = datetime.now(timezone.utc)
@@ -190,13 +230,12 @@ class App:
         if flight.state == FlightState.DESCENT:
             # Predict immediately on the burst transition, then at most every
             # descent_predict_seconds of sonde time - not every 1 Hz frame.
+            # The throttle marks at *request* time, so a slow or failing
+            # prediction retries on the throttle cadence, not per frame.
             if TrackerEvent.BURST in events or self._descent_pred_due(flight):
-                pred = self.predictor.predict(flight)
-                if pred is not None:
-                    self._mark_predicted(flight)
-                    self.store.save_prediction(pred)
-                    self.alerts.handle_prediction(flight, pred, self._subscribers,
-                                                  now=flight.last_seen)
+                self._mark_predicted(flight)
+                self._predict.request(flight, "descent")
+                self.apply_predictions()
 
     def _descent_pred_due(self, flight) -> bool:
         if flight.last_t is None:
@@ -233,6 +272,78 @@ class App:
                  "from SondeHub", flight.serial, frame.alt)
         self._backfill_buffer[flight.serial] = [frame]
         return True
+
+    def _request_outlook_refresh(self) -> None:
+        """Manual recompute (the dashboard's button, via the web thread):
+        refresh now on the cached forecast cycle, and kick the downloader so a
+        recompute against any newer cycle follows. Reads subscribers fresh from
+        the (thread-safe) store rather than the consumer thread's cache, so a
+        location saved moments earlier is already scored."""
+        self._outlook.request_refresh(self.store.list_subscribers(active_only=True))
+        self._outlook_dl_kick.set()
+
+    def _outlook_status(self) -> dict:
+        """Busy state + progress for ``GET /api/outlook`` (called on the web
+        thread). The worker's stage wins while a refresh computes; otherwise a
+        mid-pass extended-horizon GFS download shows as ``download`` with its
+        file count. A download counts as busy too - a recompute follows
+        automatically when its files land, so the Recompute button would be
+        redundant while one runs."""
+        dl = self._outlook_dl_progress
+        prog = self._outlook.progress
+        if prog is None and dl is not None:
+            prog = ("download",) + dl
+        return {
+            "busy": self._outlook.busy or dl is not None,
+            "progress": (None if prog is None else
+                         {"stage": prog[0], "done": prog[1], "total": prog[2]}),
+        }
+
+    def _outlook_dl_tick(self, done: int, total: int) -> None:
+        """Per-file progress from download_gfs_cycle, on the outlook-gfs
+        thread; the doorbell live-updates the dashboard's busy tag."""
+        self._outlook_dl_progress = (done, total)
+        self._ring_outlook_progress()
+
+    def _ring_outlook_progress(self) -> None:
+        """Progress-only doorbell: open dashboards refetch ``/api/outlook``
+        for the busy tag, without the map redraw the ``outlook`` event drags
+        in. The EventBus debounce coalesces bursts to ~1 Hz."""
+        cb = self.store.on_change
+        if cb is not None:
+            cb("outlook_progress")
+
+    def apply_outlook(self) -> int:
+        """Drain completed outlook refreshes: store the newest one and run its
+        alert pass. On the consumer thread, like apply_backfills - store writes
+        and AlertManager calls stay single-threaded. Returns the number of
+        outlook rows applied."""
+        results = self._outlook.drain()
+        if not results:
+            return 0
+        rows = results[-1]      # coalesce: an older refresh is already stale
+        self.store.replace_outlook(rows)
+        self.alerts.handle_outlook(rows, self._subscribers)
+        return len(rows)
+
+    def apply_predictions(self) -> int:
+        """Drain computed predictions: persist them and run the alert pass
+        against the *live* flight, which may have moved on while the worker
+        computed - a flight that landed or was dropped is skipped, and only a
+        still-descending flight's descent prediction can alert. On the consumer
+        thread, like apply_backfills - store writes and AlertManager calls stay
+        single-threaded. Returns the number of predictions applied."""
+        n = 0
+        for serial, launch_day, kind, pred in self._predict.drain():
+            flight = self.tracker.flights.get((serial, launch_day))
+            if flight is None or flight.state == FlightState.LANDED:
+                continue
+            self.store.save_prediction(pred)
+            n += 1
+            if kind == "descent" and flight.state == FlightState.DESCENT:
+                self.alerts.handle_prediction(flight, pred, self._subscribers,
+                                              now=flight.last_seen)
+        return n
 
     def apply_backfills(self) -> int:
         """Drain completed history fetches and rebuild their flights. Runs on
@@ -296,12 +407,9 @@ class App:
             self.alerts.handle_landed(fl, self._subscribers, now=fl.last_seen)
         elif fl.state == FlightState.DESCENT:
             # falling right now: predict immediately off the rebuilt profile
-            pred = self.predictor.predict(fl)
-            if pred is not None:
-                self._mark_predicted(fl)
-                self.store.save_prediction(pred)
-                self.alerts.handle_prediction(fl, pred, self._subscribers,
-                                              now=fl.last_seen)
+            self._mark_predicted(fl)
+            self._predict.request(fl, "descent")
+            self.apply_predictions()
         return True
 
     def _request_recoveries(self, now: datetime) -> int:
@@ -348,23 +456,20 @@ class App:
         return set(self._recovery_pending)
 
     def predict_active(self, now: datetime | None = None) -> int:
-        """Refresh pre-burst landing predictions + paths for every sonde still
-        going up. DESCENT flights are predicted per-frame in
+        """Request a refreshed pre-burst landing prediction + path for every
+        sonde still going up. DESCENT flights are predicted per-frame in
         :meth:`process_frame`, so this only sweeps ASCENT/FLOAT flights - giving
         each airborne sonde a current predicted path on the map even before
-        burst. Returns the number of predictions saved. Informational only:
-        alerts stay gated on DESCENT."""
+        burst. Returns the number of predictions applied this call (with the
+        worker running, this sweep's own results land on a later drain).
+        Informational only: alerts stay gated on DESCENT."""
         if not self.cfg.predict.preburst_enabled:
             return 0
-        saved = 0
         for flight in list(self.tracker.flights.values()):
             if flight.state not in (FlightState.ASCENT, FlightState.FLOAT):
                 continue
-            pred = self.predictor.predict_for_flight(flight, now=now)
-            if pred is not None:
-                self.store.save_prediction(pred)
-                saved += 1
-        return saved
+            self._predict.request(flight, "preburst", now=now)
+        return self.apply_predictions()
 
     def tick(self, now: datetime | None = None) -> None:
         """Periodic maintenance: out-of-ROI drop, silence-recovery fetches,
@@ -381,6 +486,7 @@ class App:
                 self._record_landing(flight, now=flight.last_seen or now,
                                      detected_by="timeout")
                 self.alerts.handle_landed(flight, self._subscribers, now=now)
+        self._tracked_serials = self.tracker.active_serials()
 
     def _record_landing(self, flight, now: datetime | None, detected_by: str) -> None:
         """Persist the actual landing position as accuracy ground truth."""
@@ -437,6 +543,30 @@ class App:
             land_alt=flight.last_alt, landed_at=landed_at, detected_by="timeout",
         )
 
+    def _drain_burst(self, processor: TelemetryProcessor, raw_q,
+                     timeout: float = 1.0) -> int:
+        """Process one blocking-get burst of raw frames: up to 500 queued
+        messages after the first, so a backlog clears at full speed before the
+        run loop re-checks its timers. The whole burst pays ONE WAL commit and
+        one SSE ping per change name (store.coalesce) instead of one per
+        accepted frame; the store lock is NOT held across the burst, so web
+        reads - and any alert HTTP sends fired mid-burst - don't stall behind
+        it. Returns the number of raw messages handled."""
+        try:
+            msg = raw_q.get(timeout=timeout)
+        except queue.Empty:
+            return 0
+        n = 1
+        with self.store.coalesce():
+            processor.handle_raw(msg)
+            try:
+                for _ in range(500):
+                    processor.handle_raw(raw_q.get_nowait())
+                    n += 1
+            except queue.Empty:
+                pass
+        return n
+
     # ---- health -----------------------------------------------
     def healthy(self, now: datetime | None = None) -> bool:
         now = now or datetime.now(timezone.utc)
@@ -473,6 +603,7 @@ class App:
         # wake any loop sleeping on its kick event so it exits promptly
         self._gfs_kick.set()
         self._dem_kick.set()
+        self._outlook_dl_kick.set()
 
     def start_hrrr_downloader(self) -> bool:
         """HRRR companion to the GFS timer thread: hourly cycles, own cadence.
@@ -540,6 +671,55 @@ class App:
                 log.exception("GFS download cycle failed")
             self._gfs_kick.wait(cadence)   # cadence, or an ROI-change kick
 
+    def start_outlook_downloader(self) -> bool:
+        """Extended-horizon GFS companion for the future-launch outlook:
+        coarser product, forecast hours out to ``outlook.horizon_days``, its
+        own cache dir. Always started (idle while ``outlook.enabled`` is off,
+        checked per pass) so the settings editor can hot-toggle the outlook
+        without a thread-start path."""
+        if self._outlook_thread is not None and self._outlook_thread.is_alive():
+            return False
+        self._outlook_thread = threading.Thread(
+            target=self._outlook_gfs_loop, name="outlook-gfs", daemon=True)
+        self._outlook_thread.start()
+        return True
+
+    def _outlook_gfs_loop(self) -> None:
+        while not self._gfs_stop.is_set():
+            self._outlook_dl_kick.clear()
+            try:
+                oc = self.cfg.outlook
+                if oc.enabled and self._capture_box is not None:
+                    # Forecast hours are cycle-relative but launches are
+                    # now-relative, and the newest cycle runs up to ~10 h
+                    # behind now (publication latency + cadence). Reach
+                    # horizon + that lag + a whole flight past the last
+                    # launch, or the coverage guard always skips the tail.
+                    step = max(1, oc.gfs_step_hours)
+                    fxx = list(range(0, oc.horizon_days * 24 + 15 + step, step))
+                    # shows as "downloading forecast x/y" in the dashboard's
+                    # outlook tag; cleared however the pass ends
+                    self._outlook_dl_progress = (0, len(fxx))
+                    self._ring_outlook_progress()
+                    try:
+                        got = download_gfs_cycle(
+                            self.cfg, self._capture_box, fxx=fxx,
+                            product=oc.gfs_product,
+                            dest=oc.gfs_path or self.cfg.gfs.path,
+                            keep_hours=oc.gfs_keep_hours,
+                            progress_cb=self._outlook_dl_tick)
+                    finally:
+                        self._outlook_dl_progress = None
+                        self._ring_outlook_progress()
+                    if got:
+                        # files present (fresh or already on disk): recompute
+                        # against the newest cycle
+                        self._outlook.request_refresh(self._subscribers)
+            except Exception:  # noqa: BLE001 - never let the timer thread die
+                log.exception("outlook GFS download cycle failed")
+            cadence = max(600.0, self.cfg.outlook.refresh_hours * 3600.0)
+            self._outlook_dl_kick.wait(cadence)   # cadence, or an ROI/settings kick
+
     # ---- in-app web dashboard ---------------------------
     def start_web_server(self) -> bool:
         """Serve the dashboard / onboarding UI in-process on a daemon thread, so
@@ -555,7 +735,9 @@ class App:
 
         self._web_server = build_server(
             self.cfg, self.store, host=self.cfg.web.host, port=self.cfg.web.port,
-            config_path=self.config_path)
+            config_path=self.config_path,
+            outlook_refresh=self._request_outlook_refresh,
+            outlook_status=self._outlook_status)
         self._web_thread = threading.Thread(
             target=self._web_server.run, name="web-ui", daemon=True)
         self._web_thread.start()
@@ -569,26 +751,22 @@ class App:
 
     # ---- live run ---------------------------------------------------------
     def run(self) -> None:  # pragma: no cover - needs network/broker
-        """Single-threaded consumer loop: the MQTT thread only enqueues raw
-        frames; this thread does all parsing/tracking/prediction + maintenance,
-        so DEM lookups stay on one thread."""
-        raw_q: queue.Queue = queue.Queue(maxsize=200_000)
+        """Consumer loop: the MQTT thread only enqueues raw frames; this thread
+        does all parsing/tracking + store writes/alerts + maintenance.
+        Predictions compute on the PredictWorker pool (so a heavy event can't
+        starve ingest) and are applied here via apply_predictions()."""
+        raw_q = DropOldestQueue(maxsize=200_000)
         processor = TelemetryProcessor(self.cfg.ingest, on_frames=self.on_frames)
 
-        dropped = {"n": 0, "t": 0.0}
-
         def enqueue(msg: dict) -> None:
-            try:
-                raw_q.put_nowait(msg)
-            except queue.Full:
-                # rate-limit: one line per window, not one per dropped frame
-                dropped["n"] += 1
-                now = time.monotonic()
-                if now - dropped["t"] >= 10.0:
-                    log.warning("ingest queue full; dropped %d frame(s) in the "
-                                "last 10s - consumer falling behind", dropped["n"])
-                    dropped["n"] = 0
-                    dropped["t"] = now
+            # MQTT-thread prefilter: the firehose is global, our interest is
+            # not. ~98% of frames drop here for the cost of a bbox check on
+            # the raw dict, so the consumer (full parse + reorder per frame)
+            # only ever sees frames that can matter. The box/serials
+            # attributes are reassigned whole on the consumer thread; reading
+            # them here is an atomic reference read.
+            if raw_in_scope(msg, self._capture_box, self._tracked_serials):
+                raw_q.put(msg)
 
         stream = SondeHubStream(enqueue, self.cfg.ingest)
         t = threading.Thread(target=stream.run_forever, name="sondehub", daemon=True)
@@ -597,9 +775,14 @@ class App:
         # always alive (idle when backfill_enabled is off), so the settings
         # editor can hot-toggle backfill without a thread-start path
         self._backfill.start()
+        self._outlook.start()
+        self._predict.start(
+            self.cfg.predict.workers,
+            proc_cfg=self.cfg if self.cfg.predict.pool == "processes" else None)
         self.start_gfs_downloader()
         self.start_hrrr_downloader()
         self.start_dem_downloader()
+        self.start_outlook_downloader()
         self.start_web_server()
 
         last_tick = 0.0
@@ -607,15 +790,10 @@ class App:
         last_reload = time.monotonic()
         try:
             while True:
-                try:
-                    processor.handle_raw(raw_q.get(timeout=1.0))
-                    # drain a backlog batch before re-checking the timers, so a
-                    # burst of buffered frames clears at full speed
-                    for _ in range(500):
-                        processor.handle_raw(raw_q.get_nowait())
-                except queue.Empty:
-                    pass
+                self._drain_burst(processor, raw_q)
                 self.apply_backfills()
+                self.apply_outlook()
+                self.apply_predictions()
                 now_mono = time.monotonic()
                 if now_mono - last_tick >= self.cfg.tick_seconds:
                     # The silence sweeps compare wall-clock now to *sonde-time*
@@ -629,6 +807,10 @@ class App:
                                     backlog)
                     else:
                         self.tick()
+                    # safe even while backlogged: only touches serials whose
+                    # frames stopped ARRIVING (wall clock at push), which a
+                    # backlog of still-queued frames doesn't mimic
+                    processor.evict_idle(_REORDER_IDLE_EVICT_SECONDS)
                     self.write_heartbeat()
                     last_tick = now_mono
                 if now_mono - last_predict >= self.cfg.predict.predict_active_seconds:
@@ -647,5 +829,7 @@ class App:
             log.info("shutting down")
             stream.stop()
             self._backfill.stop()
+            self._outlook.stop()
+            self._predict.stop()
             self.stop_gfs_downloader()
             self.stop_web_server()

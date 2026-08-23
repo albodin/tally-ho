@@ -18,9 +18,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .config import Config, display_tzinfo
-from windfall.geo import haversine_km
+from windfall.geo import bearing_deg, compass_point, haversine_km
 from .geofence import Match, geofence_matches
 from .models import AlertType, FlightState, Prediction, Subscriber
+from .outlook import outlook_serial
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -205,6 +206,41 @@ class AlertManager:
                     sent.append(msg)
         return sent
 
+    # ---- OUTLOOK (called per applied outlook refresh) ---------------------
+    def handle_outlook(
+        self, rows: list[dict], subscribers: list[Subscriber],
+        now: datetime | None = None,
+    ) -> list[NtfyMessage]:
+        """Heads-up alerts for future launches likely to land inside a watched
+        circle: probability ≥ ``outlook.notify_probability`` and launch within
+        ``outlook.notify_lead_hours`` (multi-day leads are too volatile to
+        push; the dashboard shows the whole horizon). One alert per
+        (subscriber, site, launch instant), ever - forecasts flip between
+        cycles, and de-dup beats a retract/re-alert seesaw."""
+        now = now or _utcnow()
+        lead = self.cfg.outlook.notify_lead_hours * 3600.0
+        sent: list[NtfyMessage] = []
+        for row in rows:
+            launch = row["launch_time"]
+            until = (launch - now).total_seconds()
+            if not (0.0 < until <= lead) or row.get("land_lat") is None:
+                continue
+            for sub in subscribers:
+                if not sub.active or not sub.notify_enabled or sub.id is None:
+                    continue
+                p = (row.get("probs") or {}).get(sub.id, 0.0)
+                if p < self.cfg.outlook.notify_probability:
+                    continue
+                d = haversine_km(sub.lat, sub.lon, row["land_lat"], row["land_lon"])
+                if self.store.record_alert(
+                        sub.id, outlook_serial(row["site_id"], launch),
+                        launch.date(), AlertType.OUTLOOK, d,
+                        row["land_lat"], row["land_lon"], now):
+                    msg = self._outlook_msg(row, sub, p, d)
+                    if self.sink.send(msg):
+                        sent.append(msg)
+        return sent
+
     # ---- message formatting ----------------------------------
     def _inbound_msg(self, flight, prediction: Prediction, m: Match) -> NtfyMessage:
         sub = m.subscriber
@@ -247,6 +283,31 @@ class AlertManager:
             priority=5, tags=["balloon", "white_check_mark"],
             click=self._map_url(flight.last_lat, flight.last_lon),
             actions=self._track_action(flight.serial),
+            token_ref=sub.ntfy_token_ref, markdown=True,
+        )
+
+    def _outlook_msg(self, row: dict, sub: Subscriber, p: float,
+                     distance_km: float) -> NtfyMessage:
+        launch_local = row["launch_time"].astimezone(self._tz)
+        b = bearing_deg(sub.lat, sub.lon, row["land_lat"], row["land_lon"])
+        title = (f"Tally-ho: outlook - launch {launch_local.strftime('%a %H:%M')} "
+                 f"may land {_dist(distance_km, sub.units)} {compass_point(b)}")
+        eta = row.get("land_eta")
+        eta_s = eta.astimezone(self._tz).strftime("%a %H:%M %Z") if eta else "?"
+        radius = row.get("radius_km")
+        body = (
+            f"**{row.get('site_name') or row['site_id']}** launch "
+            f"{launch_local.strftime('%a %d %b %H:%M %Z')}\n"
+            f"predicted landing {row['land_lat']:.5f}, {row['land_lon']:.5f}\n"
+            f"ETA {eta_s} · {_dist(distance_km, sub.units)} "
+            f"{compass_point(b)} of you\n"
+            f"{p:.0%} chance inside your {_dist(sub.radius_km, sub.units)} circle"
+            + (f" · ±{_dist(radius, sub.units)}" if radius is not None else "")
+        )
+        return NtfyMessage(
+            server=sub.ntfy_server, topic=sub.ntfy_topic, title=title, body=body,
+            priority=3, tags=["balloon", "crystal_ball"],
+            click=self._map_url(row["land_lat"], row["land_lon"]),
             token_ref=sub.ntfy_token_ref, markdown=True,
         )
 

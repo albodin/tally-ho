@@ -16,7 +16,7 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -150,6 +150,30 @@ CREATE TABLE IF NOT EXISTS alerts (
     UNIQUE (subscriber_id, serial, launch_day, alert_type)
 );
 
+-- Future-launch outlook: one row per hypothetical (site, launch time) inside
+-- the horizon, wholesale-replaced by each successful refresh. probs_json maps
+-- subscriber id -> fraction of ensemble members landing inside their circle.
+CREATE TABLE IF NOT EXISTS outlook (
+    site_id      TEXT NOT NULL,    -- station id, or "local:<lat>,<lon>" for learned sites
+    site_name    TEXT,
+    site_lat     REAL NOT NULL,
+    site_lon     REAL NOT NULL,
+    launch_time  TEXT NOT NULL,    -- ISO UTC (launch_offset_minutes applied)
+    land_lat     REAL,
+    land_lon     REAL,
+    land_eta     TEXT,
+    radius_km    REAL,
+    burst_lat    REAL,
+    burst_lon    REAL,
+    burst_alt    REAL,
+    path_json    TEXT,             -- [[lat, lon, alt], ...]
+    probs_json   TEXT NOT NULL DEFAULT '{}',
+    n_members    INTEGER,
+    gfs_cycle    TEXT,             -- forecast cycle the row was computed from
+    computed_at  TEXT NOT NULL,
+    PRIMARY KEY (site_id, launch_time)
+);
+
 -- Web-UI accounts (the dashboard requires a login; created by the first-run
 -- setup wizard).
 CREATE TABLE IF NOT EXISTS users (
@@ -172,7 +196,7 @@ CREATE TABLE IF NOT EXISTS kv (
 # (existing databases replay it). A migration is the SQL upgrading from the
 # previous version, or a callable taking the connection when it needs Python
 # (data backfills, table rebuilds).
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 
 def _migrate_v2_path_burst(conn: sqlite3.Connection) -> None:
@@ -185,8 +209,34 @@ def _migrate_v2_path_burst(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE prediction_paths ADD COLUMN {col} REAL")
 
 
+# v3: the future-launch outlook table. IF NOT EXISTS keeps it idempotent for an
+# adopted pre-versioning file fabricated from a newer shape (see _apply_schema).
+_MIGRATE_V3_OUTLOOK = """
+CREATE TABLE IF NOT EXISTS outlook (
+    site_id      TEXT NOT NULL,
+    site_name    TEXT,
+    site_lat     REAL NOT NULL,
+    site_lon     REAL NOT NULL,
+    launch_time  TEXT NOT NULL,
+    land_lat     REAL,
+    land_lon     REAL,
+    land_eta     TEXT,
+    radius_km    REAL,
+    burst_lat    REAL,
+    burst_lon    REAL,
+    burst_alt    REAL,
+    path_json    TEXT,
+    probs_json   TEXT NOT NULL DEFAULT '{}',
+    n_members    INTEGER,
+    gfs_cycle    TEXT,
+    computed_at  TEXT NOT NULL,
+    PRIMARY KEY (site_id, launch_time)
+);
+"""
+
 _MIGRATIONS: dict[int, str | Callable[[sqlite3.Connection], None]] = {
     2: _migrate_v2_path_burst,
+    3: _MIGRATE_V3_OUTLOOK,
 }
 
 
@@ -209,6 +259,19 @@ def _dt(s: str | None) -> datetime | None:
     return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 
+def _decode_outlook_row(r: dict) -> dict:
+    """Decode one raw outlook row in place: ISO strings back to datetimes,
+    JSON columns back to Python (``path`` as a list, int-keyed ``probs``)."""
+    r["launch_time"] = _dt(r["launch_time"])
+    r["land_eta"] = _dt(r["land_eta"])
+    r["gfs_cycle"] = _dt(r["gfs_cycle"])
+    r["computed_at"] = _dt(r["computed_at"])
+    r["path"] = json.loads(r.pop("path_json") or "[]")
+    r["probs"] = {int(k): v for k, v in
+                  json.loads(r.pop("probs_json") or "{}").items()}
+    return r
+
+
 class Store:
     def __init__(self, path: str | Path = "data/tallyho.db"):
         self.path = str(path)
@@ -218,6 +281,14 @@ class Store:
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        # NORMAL: commits append to the WAL without an fsync (only checkpoints
+        # sync). The default FULL fsyncs EVERY commit - and the tracker commits
+        # once per accepted frame, which capped ingest at ~150 frames/s on NVMe
+        # (far less on spinning/fuse storage) while a 30-flight event produces
+        # ~30/s sustained. Consistency is preserved on crash; the worst case is
+        # losing the last moments of commits, which history backfill re-fetches
+        # from SondeHub anyway.
+        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         # WAL allows one writer + many readers across processes (the daemon writes
         # flights/predictions/alerts while `tallyho web` writes subscribers). Retry
@@ -262,6 +333,30 @@ class Store:
             try:
                 yield
             finally:
+                self._batch_depth -= 1
+                if self._batch_depth == 0:
+                    names, self._batch_names = self._batch_names, set()
+                    self._conn.commit()
+                    for name in names:
+                        self._changed(name)
+
+    @contextmanager
+    def coalesce(self):
+        """Defer commits and change pings like :meth:`batch`, WITHOUT holding
+        the write lock across the body: each write still locks individually,
+        so readers (the web API) interleave freely, and slow non-store work -
+        the alert HTTP sends the ingest pipeline fires mid-burst - never
+        stalls them. The trade: no atomicity. Readers may see rows whose
+        commit is still pending (same-connection reads always do; a crash
+        loses at most the burst, which history backfill re-fetches). Use
+        :meth:`batch` when the group must appear atomically; use this to make
+        many small independent writes pay one commit + one ping per name."""
+        with self._lock:
+            self._batch_depth += 1
+        try:
+            yield
+        finally:
+            with self._lock:
                 self._batch_depth -= 1
                 if self._batch_depth == 0:
                     names, self._batch_names = self._batch_names, set()
@@ -397,6 +492,37 @@ class Store:
                 (_like_prefix(family), int(limit)),
             )
             return [r["descent_b"] for r in cur.fetchall()]
+
+    def launch_sites(self, min_flights: int = 4) -> list[dict]:
+        """Launch sites *learned from history*: clusters of observed launch
+        positions (rounded to ~0.1°, ≈ 11 km) with at least ``min_flights``
+        flights. Supplements the SondeHub site registry with sites it doesn't
+        list - see :mod:`tallyho.outlook`."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT AVG(launch_lat) AS lat, AVG(launch_lon) AS lon, "
+                "COUNT(*) AS n, MAX(type) AS type "
+                "FROM flights WHERE launch_lat IS NOT NULL AND launch_lon IS NOT NULL "
+                "GROUP BY ROUND(launch_lat, 1), ROUND(launch_lon, 1) "
+                "HAVING COUNT(*) >= ?",
+                (int(min_flights),),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def launch_first_seens(
+        self, lat: float, lon: float, box_deg: float = 0.25, limit: int = 60,
+    ) -> list[datetime]:
+        """``first_seen`` timestamps of recent flights launched near (lat, lon),
+        for inferring a learned site's typical launch hours."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT first_seen FROM flights WHERE first_seen IS NOT NULL "
+                "AND launch_lat BETWEEN ? AND ? AND launch_lon BETWEEN ? AND ? "
+                "ORDER BY launch_day DESC, last_seen DESC LIMIT ?",
+                (lat - box_deg, lat + box_deg, lon - box_deg, lon + box_deg,
+                 int(limit)),
+            )
+            return [d for r in cur.fetchall() if (d := _dt(r["first_seen"]))]
 
     # ---- wind profiles ----------------------------------------------------
     def save_profile(self, serial: str, launch_day: date, profile_json: dict) -> None:
@@ -809,12 +935,16 @@ class Store:
     def clear_alerts(self) -> int:
         """Wipe the recent-alerts history. Rows for flights still in the air are
         kept: the alerts table is also the de-dup record, so deleting an active
-        flight's rows would re-send its INBOUND/UPDATE pushes. Returns the
-        number of deleted rows."""
+        flight's rows would re-send its INBOUND/UPDATE pushes. OUTLOOK rows for
+        launches that haven't happened yet are kept for the same reason - their
+        synthetic serials never match a flight, so the flights subquery alone
+        would wipe them and the next refresh would re-push. Returns the number
+        of deleted rows."""
         with self._lock:
             n = self._conn.execute(
                 "DELETE FROM alerts WHERE (serial, launch_day) NOT IN "
-                "(SELECT serial, launch_day FROM flights WHERE state != 'LANDED')"
+                "(SELECT serial, launch_day FROM flights WHERE state != 'LANDED') "
+                "AND NOT (alert_type='OUTLOOK' AND launch_day >= date('now'))"
             ).rowcount
             self._conn.commit()
         self._changed("alerts")
@@ -839,6 +969,107 @@ class Store:
         """Total sent-alert rows - the unpaged size behind :meth:`recent_alerts`."""
         with self._lock:
             return self._conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+
+    # ---- future-launch outlook ---------------------------------------------
+    def replace_outlook(self, rows: list[dict]) -> None:
+        """Wholesale-replace the outlook table with one refresh's rows in a
+        single transaction - readers (and the SSE ping) see the new horizon
+        atomically, never a half-swapped mix of two GFS cycles. Each row dict
+        carries the table's columns with ``path`` as a list (JSON-encoded here)
+        and ``probs`` as {subscriber_id: fraction}."""
+        with self._lock:
+            self._conn.execute("DELETE FROM outlook")
+            self._conn.executemany(
+                "INSERT INTO outlook (site_id, site_name, site_lat, site_lon, "
+                "launch_time, land_lat, land_lon, land_eta, radius_km, "
+                "burst_lat, burst_lon, burst_alt, path_json, probs_json, "
+                "n_members, gfs_cycle, computed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(r["site_id"], r.get("site_name"), r["site_lat"], r["site_lon"],
+                  _iso(r["launch_time"]), r.get("land_lat"), r.get("land_lon"),
+                  _iso(r.get("land_eta")), r.get("radius_km"),
+                  r.get("burst_lat"), r.get("burst_lon"), r.get("burst_alt"),
+                  json.dumps(r.get("path") or []),
+                  json.dumps({str(k): v for k, v in (r.get("probs") or {}).items()}),
+                  r.get("n_members"), _iso(r.get("gfs_cycle")),
+                  _iso(r["computed_at"])) for r in rows],
+            )
+            self._commit("outlook")
+
+    def list_outlook(self, include_past_hours: float = 1.0,
+                     limit: int | None = None, offset: int = 0) -> list[dict]:
+        """Outlook rows ordered by launch time, decoded (``path`` as a list,
+        ``probs`` as {subscriber_id: fraction}, times as datetimes). Launches
+        older than ``include_past_hours`` ago are dropped - between refreshes
+        the table can hold launches that have since happened (their live flight
+        is on the dashboard by then). ``limit``/``offset`` page through the
+        horizon (a wide watch area can hold thousands of launches); pair with
+        :meth:`count_outlook` for the total."""
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=include_past_hours)
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT * FROM outlook WHERE launch_time >= ? ORDER BY launch_time "
+                "LIMIT ? OFFSET ?",
+                (_iso(cutoff), -1 if limit is None else int(limit), int(offset)))
+            rows = [dict(r) for r in cur.fetchall()]
+        return [_decode_outlook_row(r) for r in rows]
+
+    def list_outlook_grouped(self, include_past_hours: float = 1.0,
+                             limit: int | None = None,
+                             offset: int = 0) -> list[dict]:
+        """One page of launch *sites*, each with all its upcoming launches:
+        ``[{site_id, site_name, site_lat, site_lon, rows: [...]}, ...]`` with
+        rows decoded like :meth:`list_outlook`. Sites are ordered by their
+        soonest upcoming launch (``site_id`` breaks the frequent synoptic-hour
+        ties, else SQLite paging is nondeterministic); rows within a site are
+        chronological. ``limit``/``offset`` count sites, so groups never split
+        across pages; pair with :meth:`count_outlook_sites` for the total."""
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=include_past_hours)
+        with self._lock:
+            # The cutoff repeats in the outer WHERE: the CTE's (applied before
+            # GROUP BY) makes next_launch the soonest *upcoming* launch, the
+            # outer one drops a kept site's already-launched rows.
+            cur = self._conn.execute(
+                "WITH sites AS ("
+                "  SELECT site_id, MIN(launch_time) AS next_launch"
+                "  FROM outlook WHERE launch_time >= ?"
+                "  GROUP BY site_id ORDER BY next_launch, site_id"
+                "  LIMIT ? OFFSET ?) "
+                "SELECT o.* FROM outlook o "
+                "JOIN sites s ON s.site_id = o.site_id "
+                "WHERE o.launch_time >= ? "
+                "ORDER BY s.next_launch, s.site_id, o.launch_time",
+                (_iso(cutoff), -1 if limit is None else int(limit), int(offset),
+                 _iso(cutoff)))
+            rows = [dict(r) for r in cur.fetchall()]
+        groups: list[dict] = []
+        for r in rows:
+            _decode_outlook_row(r)
+            if not groups or groups[-1]["site_id"] != r["site_id"]:
+                groups.append({"site_id": r["site_id"],
+                               "site_name": r["site_name"],
+                               "site_lat": r["site_lat"],
+                               "site_lon": r["site_lon"], "rows": []})
+            groups[-1]["rows"].append(r)
+        return groups
+
+    def count_outlook_sites(self, include_past_hours: float = 1.0) -> int:
+        """Sites :meth:`list_outlook_grouped` would return unpaged - the total
+        behind its ``limit``/``offset`` (same not-yet-launched cutoff)."""
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=include_past_hours)
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COUNT(DISTINCT site_id) FROM outlook "
+                "WHERE launch_time >= ?", (_iso(cutoff),)).fetchone()[0]
+
+    def count_outlook(self, include_past_hours: float = 1.0) -> int:
+        """Rows :meth:`list_outlook` would return unpaged - the total behind
+        its ``limit``/``offset`` (same not-yet-launched cutoff)."""
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=include_past_hours)
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COUNT(*) FROM outlook WHERE launch_time >= ?",
+                (_iso(cutoff),)).fetchone()[0]
 
     # ---- web-UI accounts + app state ---------------------------------------
     def add_user(self, username: str, password_hash: str) -> int:

@@ -6,7 +6,29 @@ import { api, cssNum, cssVar, esc, fnum, hhmm } from "./util.js";
 // preferCanvas: tracks/paths/circles render to one canvas instead of an SVG
 // node per shape - SVG re-projection of thousands of points is what made
 // zooming laggy.
-export const map = L.map("map", { worldCopyJump: true, preferCanvas: true }).setView([20, 0], 2);
+export const map = L.map("map", { worldCopyJump: true, preferCanvas: true });
+
+// The view (center + zoom) is a per-browser preference too: restored from
+// localStorage instead of the default world view, and saved on every moveend
+// (zooms end with one as well). Registered *after* the initial setView so
+// that one doesn't persist the default. A restored view also suppresses the
+// one-time auto-fit to the current features in refreshMap (didFit below).
+const VIEW_KEY = "tallyho.mapView";
+const loadView = () => {
+  try {
+    const v = JSON.parse(localStorage.getItem(VIEW_KEY));
+    if (v && [v.lat, v.lng, v.zoom].every(Number.isFinite) && Math.abs(v.lat) <= 90) return v;
+  } catch { /* ignore */ }
+  return null;
+};
+const savedView = loadView();
+if (savedView) map.setView([savedView.lat, savedView.lng], savedView.zoom);
+else map.setView([20, 0], 2);
+map.on("moveend", () => {
+  const c = map.getCenter().wrap();
+  try { localStorage.setItem(VIEW_KEY, JSON.stringify({ lat: c.lat, lng: c.lng, zoom: map.getZoom() })); }
+  catch { /* ignore */ }
+});
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19, attribution: "© OpenStreetMap",
   updateWhenZooming: false, keepBuffer: 4,
@@ -20,16 +42,40 @@ const pathLayer = L.layerGroup().addTo(map);
 const predLayer = L.layerGroup().addTo(map);
 const landingLayer = L.layerGroup().addTo(map);
 const subLayer = L.layerGroup().addTo(map);
+const outlookLayer = L.layerGroup().addTo(map);
 // per-sonde prediction-history overlay - refreshMap never clears it (like the
 // subscriber form's draft layer), so an open history trail survives the 15 s
 // map rebuilds
 export const historyLayer = L.layerGroup().addTo(map);
-L.control.layers(null, {
+const overlays = {
   "Launch sites": launchLayer, "Flown tracks": trackLayer, "Sondes": flightLayer,
   "Predicted paths": pathLayer, "Predicted landings": predLayer,
   "Actual landings": landingLayer, "Watched locations": subLayer,
-  "Prediction history": historyLayer
-}, { collapsed: false }).addTo(map);
+  "Outlook": outlookLayer, "Prediction history": historyLayer
+};
+
+// Overlay visibility is a per-browser preference, so it lives in
+// localStorage (keyed by the control's label; a layer missing from the saved
+// state defaults to visible, so newly added overlays never start hidden).
+// Storage can be absent or throw (private windows, blocked site data) - then
+// everything simply stays on. Hidden layers are removed *before* the control
+// is built so its checkboxes start out consistent with the map.
+const LAYERS_KEY = "tallyho.mapLayers";
+const loadLayerState = () => {
+  try { return JSON.parse(localStorage.getItem(LAYERS_KEY)) || {}; }
+  catch { return {}; }
+};
+const saveLayerState = () => {
+  const state = {};
+  for (const [name, g] of Object.entries(overlays)) state[name] = map.hasLayer(g);
+  try { localStorage.setItem(LAYERS_KEY, JSON.stringify(state)); } catch { /* ignore */ }
+};
+const saved = loadLayerState();
+for (const [name, g] of Object.entries(overlays)) {
+  if (saved[name] === false) map.removeLayer(g);
+}
+L.control.layers(null, overlays, { collapsed: false }).addTo(map);
+map.on("overlayadd overlayremove", saveLayerState);
 
 // Map colors are read at *draw* time, not module load: the CSS variables
 // (dashboard.css fallbacks) are overwritten by the configured [colors]
@@ -49,6 +95,35 @@ export const landingStyle = () => {
   return { radius:5, color:c, weight:2, fillColor:c,
            fillOpacity: cssNum("--landing-fill-opacity") };
 };
+
+// Kilometer-scale range rings are polygons, not L.circle: the canvas renderer
+// never clips circles, so once zoomed well inside one, a dashed ring's dash
+// pattern is still rasterized along the FULL circumference (megapixels of
+// off-screen arc) on every redraw - that made high zoom laggy. Polygons go
+// through Leaflet's viewport clipping, so only the visible arc is stroked.
+// Vertices come from the spherical destination-point formula (a true
+// ground-distance ring); longitudes are left unwrapped so a ring straddling
+// the antimeridian stays contiguous. smoothFactor:0 because Leaflet's default
+// per-zoom simplification (~1px tolerance) collapses a small on-screen ring
+// to a visibly cornered ~12-gon when zoomed out; 120 unsimplified vertices
+// are cheap to stroke.
+const RING_VERTICES = 120;
+export const ringLatLngs = (lat, lon, radiusM) => {
+  const d = radiusM / 6371000, la = lat * Math.PI / 180;
+  const sinLa = Math.sin(la), cosLa = Math.cos(la);
+  const sinD = Math.sin(d), cosD = Math.cos(d);
+  const pts = [];
+  for (let i = 0; i < RING_VERTICES; i++) {
+    const th = 2 * Math.PI * i / RING_VERTICES;
+    const la2 = Math.asin(sinLa * cosD + cosLa * sinD * Math.cos(th));
+    const dLon = Math.atan2(Math.sin(th) * sinD * cosLa,
+                            cosD - sinLa * Math.sin(la2));
+    pts.push([la2 * 180 / Math.PI, lon + dLon * 180 / Math.PI]);
+  }
+  return pts;
+};
+export const ringPolygon = (lat, lon, radiusM, opts) =>
+  L.polygon(ringLatLngs(lat, lon, radiusM), { smoothFactor: 0, ...opts });
 
 // ---- drawn SVG icons (consistent everywhere, unlike OS emoji fonts) ----
 // The fills inside are illustration colors (balloon shades, parachute canvas),
@@ -124,31 +199,71 @@ const predBurstIcon = () => {
   return svgIcon(burstSvg(`${c}4d`, c), 18, 18, [9, 9], [0, -8]);
 };
 
-let didFit = false;
+// clearLayers() during a rebuild destroys the layer whose popup is open,
+// which would close the popup - on a live sonde that happened seconds after
+// clicking it. Closing + re-opening visibly flickers (Leaflet fades the old
+// popup out and the new one in), so instead the open popup itself survives
+// the rebuild: its doomed source layer is disarmed (so the layer's removal
+// can't close it), and afterwards the rebuilt layer with the same identity
+// key adopts it - swapping in fresh content and position in place, with no
+// close/open cycle to blink.
+let openKey = null, openPop = null;
+map.on("popupopen", (e) => {
+  openPop = e.popup;
+  openKey = e.popup._source?._featureKey ?? null;
+});
+map.on("popupclose", () => { openPop = null; openKey = null; });
+const keyed = (layer, key) => { layer._featureKey = key; return layer; };
+const adoptPopup = (pop, key) => {
+  for (const g of [launchLayer, trackLayer, flightLayer, pathLayer,
+                   predLayer, landingLayer, outlookLayer]) {
+    let hit = null;
+    g.eachLayer((l) => { if (l._featureKey === key) hit = l; });
+    if (!hit) continue;
+    // the rebuilt layer's freshly bound popup only donates its content; the
+    // live popup keeps its DOM. Rewiring _popup/_source makes the layer's
+    // click/remove handlers act on the adopted popup and re-anchors it.
+    const fresh = hit.getPopup().getContent();
+    hit._popup = pop;
+    pop._source = hit;
+    if (fresh !== pop.getContent()) pop.setContent(fresh);
+    if (hit.getLatLng) pop.setLatLng(hit.getLatLng());  // follow a moved marker
+    return true;                     // (line popups stay where the user clicked)
+  }
+  return false;
+};
+
+let didFit = savedView !== null;  // a remembered view beats the auto-fit
 let lastMapJson = "";
 export async function refreshMap() {
   const fc = await api("/api/map");
-  // Rebuilding every layer is the expensive part (and it closes open popups);
-  // skip it entirely when nothing on the map has changed since last refresh.
+  // Rebuilding every layer is the expensive part; skip it entirely when
+  // nothing on the map has changed since last refresh.
   const fcJson = JSON.stringify(fc);
   if (fcJson === lastMapJson) return;
   lastMapJson = fcJson;
+  // keep the open popup alive through the rebuild: nulling the doomed source
+  // layer's _popup disarms its remove→closePopup handler, so clearLayers()
+  // below removes the layer but leaves the popup on the map for adoptPopup
+  const pop = openKey ? openPop : null, popKey = openKey;
+  if (pop) pop._source._popup = null;
   launchLayer.clearLayers(); trackLayer.clearLayers();
   flightLayer.clearLayers(); pathLayer.clearLayers(); predLayer.clearLayers();
-  landingLayer.clearLayers(); subLayer.clearLayers();
+  landingLayer.clearLayers(); subLayer.clearLayers(); outlookLayer.clearLayers();
   const pts = [];
   for (const f of fc.features) {
     const p = f.properties;
     if (p.kind === "track") {
       // solid line of where the sonde has actually flown (launch → now)
       const line = f.geometry.coordinates.map(([lon, lat]) => [lat, lon]);
-      L.polyline(line, { color: trackColor(), weight:2,
-        opacity: cssNum("--track-opacity") }).bindPopup(
+      keyed(L.polyline(line, { color: trackColor(), weight:2,
+        opacity: cssNum("--track-opacity") }), `track:${p.serial}`).bindPopup(
         `<b>${esc(p.serial)}</b> flown track`
       ).addTo(trackLayer);
       // observed burst point (the track's apogee), once the tracker called it
       if (p.burst_lat != null)
-        L.marker([p.burst_lat, p.burst_lon], { icon: burstIcon }).bindPopup(
+        keyed(L.marker([p.burst_lat, p.burst_lon], { icon: burstIcon }),
+              `burst:${p.serial}`).bindPopup(
           `<b>${esc(p.serial)}</b> burst<br>${fnum(p.burst_lat,5)}, ${fnum(p.burst_lon,5)}`
           + `<br>${fnum(p.burst_alt,0)} m`
         ).addTo(trackLayer);
@@ -158,52 +273,78 @@ export async function refreshMap() {
     if (p.kind === "path") {
       // GeoJSON LineString: [[lon, lat], ...] → Leaflet [lat, lon]
       const line = f.geometry.coordinates.map(([lon, lat]) => [lat, lon]);
-      L.polyline(line, { color: sourceColor(p.source), weight:2,
-        opacity: cssNum("--path-opacity"), dashArray:"6,6" }).bindPopup(
+      keyed(L.polyline(line, { color: sourceColor(p.source), weight:2,
+        opacity: cssNum("--path-opacity"), dashArray:"6,6" }), `path:${p.serial}`).bindPopup(
         `<b>${esc(p.serial)}</b> predicted path<br>source ${esc(p.source)} · land ${hhmm(p.eta)}`
       ).addTo(pathLayer);
       // pre-burst paths carry their predicted burst point (~ marks an estimate)
       if (p.burst_lat != null)
-        L.marker([p.burst_lat, p.burst_lon], { icon: predBurstIcon() }).bindPopup(
+        keyed(L.marker([p.burst_lat, p.burst_lon], { icon: predBurstIcon() }),
+              `predburst:${p.serial}`).bindPopup(
           `<b>${esc(p.serial)}</b> predicted burst<br>${fnum(p.burst_lat,5)}, ${fnum(p.burst_lon,5)}`
           + `<br>~${fnum(p.burst_alt,0)} m`
         ).addTo(pathLayer);
       for (const ll of line) pts.push(ll);
       continue;
     }
+    if (p.kind === "outlook_path") {
+      // hypothetical future flight: dashed line in its own [colors] color +
+      // opacity. Not pushed into pts - the initial fit frames live activity,
+      // not a horizon of maybes.
+      const line = f.geometry.coordinates.map(([lon, lat]) => [lat, lon]);
+      L.polyline(line, { color: cssVar("--outlook-path"), weight:1.5,
+        opacity: cssNum("--outlook-path-opacity"), dashArray:"3,7" })
+        .addTo(outlookLayer);
+      continue;
+    }
     const [lon, lat] = f.geometry.coordinates;  // GeoJSON is [lon, lat]
     if (p.kind === "launch") {
-      L.marker([lat, lon], { icon: launchIcon }).bindPopup(
+      keyed(L.marker([lat, lon], { icon: launchIcon }), `launch:${p.serial}`).bindPopup(
         `<b>${esc(p.serial)}</b> launch site<br>${fnum(lat,5)}, ${fnum(lon,5)}`
         + `<br>first seen ${hhmm(p.first_seen)}`
       ).addTo(launchLayer);
       pts.push([lat, lon]);
     } else if (p.kind === "flight") {
-      L.marker([lat, lon], { icon: flightIcon(p.state) }).bindPopup(
+      keyed(L.marker([lat, lon], { icon: flightIcon(p.state) }), `flight:${p.serial}`).bindPopup(
         `<b>${esc(p.serial)}</b> (${esc(p.ftype||"?")})<br>${esc(p.state)} · ${fnum(p.alt,0)} m`
         + `<br><a href="https://sondehub.org/${encodeURIComponent(p.serial)}" target="_blank">track ↗</a>`
       ).addTo(flightLayer);
       pts.push([lat, lon]);
     } else if (p.kind === "prediction") {
-      L.circle([lat, lon], { radius:(p.uncertainty_radius_km||0)*1000,
+      ringPolygon(lat, lon, (p.uncertainty_radius_km||0)*1000, {
         color: predColor(), weight:1,
         fillOpacity: cssNum("--prediction-fill-opacity") }).addTo(predLayer);
-      L.marker([lat, lon], { icon: predIcon() }).bindPopup(
+      keyed(L.marker([lat, lon], { icon: predIcon() }), `pred:${p.serial}`).bindPopup(
         `<b>${esc(p.serial)}</b> predicted landing<br>${fnum(lat,5)}, ${fnum(lon,5)}`
         + `<br>ETA ${hhmm(p.eta)} · ±${fnum(p.uncertainty_radius_km,1)} km · ${esc(p.source)}`
       ).addTo(predLayer);
       pts.push([lat, lon]);
     } else if (p.kind === "landing") {
-      L.circleMarker([lat, lon], landingStyle()).bindPopup(
+      keyed(L.circleMarker([lat, lon], landingStyle()), `landing:${p.serial}`).bindPopup(
         `<b>${esc(p.serial)}</b> (${esc(p.ftype||"?")}) landed<br>${fnum(lat,5)}, ${fnum(lon,5)}`
         + `<br>${hhmm(p.landed_at)} · ${fnum(p.alt,0)} m · ${esc(p.detected_by||"")}`
       ).addTo(landingLayer);
       pts.push([lat, lon]);
+    } else if (p.kind === "outlook") {
+      // hypothetical future launch's predicted landing: dashed uncertainty
+      // circle + crosshair in the outlook color, with launch/probability info
+      const c = cssVar("--outlook");
+      ringPolygon(lat, lon, (p.radius_km||0)*1000, {
+        color: c, weight:1, dashArray:"4,6",
+        fillColor: c, fillOpacity: cssNum("--outlook-fill-opacity") })
+        .addTo(outlookLayer);
+      keyed(L.marker([lat, lon], { icon: svgIcon(targetSvg(c), 26, 26, [13, 13], [0, -12]) }),
+            `outlook:${p.site_id}:${p.launch_time}`).bindPopup(
+        `<b>${esc(p.site_name || p.site_id)}</b> outlook`
+        + `<br>launch ${hhmm(p.launch_time)} · land ${hhmm(p.eta)}`
+        + `<br>${fnum(lat,5)}, ${fnum(lon,5)} · ±${fnum(p.radius_km,0)} km`
+        + `<br>${Math.round((p.p_max||0)*100)}% inside a watched circle`
+      ).addTo(outlookLayer);
     } else if (p.kind === "subscriber") {
       // pure range ring - non-interactive so clicks pass through to sondes
       // underneath; inactive rings stay a fixed "disabled" gray
       const ringColor = p.active ? cssVar("--watch") : "#5a6a7a";
-      L.circle([lat, lon], { radius:(p.radius_km||0)*1000,
+      ringPolygon(lat, lon, (p.radius_km||0)*1000, {
         color: ringColor, weight: p.active ? 3 : 1.5, dashArray:"5,5",
         opacity: p.active ? cssNum("--watch-opacity") : .5,
         fillColor: ringColor,
@@ -212,5 +353,6 @@ export async function refreshMap() {
       pts.push([lat, lon]);
     }
   }
+  if (pop && !adoptPopup(pop, popKey)) map.closePopup();  // feature vanished
   if (!didFit && pts.length) { map.fitBounds(pts, { padding:[40,40], maxZoom:10 }); didFit = true; }
 }

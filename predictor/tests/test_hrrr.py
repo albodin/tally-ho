@@ -208,3 +208,25 @@ def test_make_wind_source_matrix(tmp_path):
     cfg.hrrr.enabled = False
     from windfall.gfs import HerbieGFSSource
     assert isinstance(make_wind_source(cfg), HerbieGFSSource)
+
+
+def test_covers_gates_off_grid_lookups(tmp_path):
+    # covers() is pure projection math on the canonical CONUS grid: it must
+    # short-circuit _pair for off-grid flights (no inventory, no file scans,
+    # no per-variable warning spam) while letting CONUS flights through.
+    cfg = Config()
+    cfg.hrrr.path = str(tmp_path)
+    src = HerbieHRRRSource(cfg)
+
+    assert src.covers(39.0, -98.0)          # Kansas
+    assert src.covers(47.6, -122.3)         # Seattle
+    assert not src.covers(47.15, 12.09)     # Austria (the log-spam case)
+    assert not src.covers(-37.8, 144.9)     # Melbourne
+    assert not src.covers(-90.0, 0.0)       # pole: projection blows up → False
+
+    def boom():
+        raise AssertionError("inventory must not be consulted off-grid")
+
+    src._inventory = boom
+    assert src._pair(WHEN, 47.15, 12.09) is None
+    assert src.wind_field(47.15, 12.09, WHEN) is None

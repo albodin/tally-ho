@@ -38,6 +38,7 @@ class AlertType(str, enum.Enum):
     INBOUND = "INBOUND"
     UPDATE = "UPDATE"
     LANDED = "LANDED"
+    OUTLOOK = "OUTLOOK"   # future-launch outlook; serial is synthetic (site@HH:MM)
 
 
 @dataclass(slots=True)

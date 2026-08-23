@@ -4,7 +4,7 @@
 import { $, api, setDisplayTz, status } from "./util.js";
 import { refreshMap } from "./map.js";
 import { refreshHistory } from "./history.js";
-import { refreshAccuracy, refreshAlerts, refreshFlights, refreshSubs } from "./tables.js";
+import { refreshAccuracy, refreshAlerts, refreshFlights, refreshOutlook, refreshSubs } from "./tables.js";
 import { initSubscribers } from "./subscribers.js";
 import { initTokens, refreshTokens } from "./tokens.js";
 import { connectEvents } from "./events.js";
@@ -35,7 +35,8 @@ async function loadConfig() {
 async function refreshAll() {
   try {
     await Promise.all([refreshHealth(), refreshMap(), refreshFlights(), refreshAlerts(),
-                       refreshAccuracy(), refreshSubs(), refreshTokens(), refreshHistory()]);
+                       refreshAccuracy(), refreshSubs(), refreshTokens(), refreshHistory(),
+                       refreshOutlook()]);
     if ($("status").classList.contains("err")) status(null);
   } catch (e) { status("Refresh failed: " + e.message); }
 }
@@ -53,6 +54,23 @@ $("acc-clear").addEventListener("click", async () => {
     status("Accuracy history cleared.", "ok");
     await refreshAll();
   } catch (err) { status("Clear failed: " + err.message); }
+});
+
+$("outlook-refresh").addEventListener("click", async (e) => {
+  // fire-and-forget: the worker computes in the background; the "outlook" SSE
+  // event refetches the table/map when the pass finishes (~20-80 s).
+  // Disable immediately (optimistic) - refreshOutlook() keeps the state
+  // server-authoritative from here on and re-enables when the pass is done.
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    await api("/api/outlook/refresh", { method: "POST" });
+    status("Outlook recompute requested - the table updates when the pass finishes.", "ok");
+    refreshOutlook().catch(() => {});
+  } catch (err) {
+    btn.disabled = false;
+    status("Outlook recompute failed: " + err.message);
+  }
 });
 
 $("alerts-clear").addEventListener("click", async () => {
@@ -74,8 +92,12 @@ const EVENT_REFETCH = {
   flights:     [refreshFlights, refreshMap, refreshHistory, refreshHealth],
   accuracy:    [refreshAccuracy, refreshMap, refreshFlights],
   alerts:      [refreshAlerts],
-  subscribers: [refreshSubs, refreshMap, refreshTokens, refreshHealth],
+  // subscriber edits also refetch the outlook: its probabilities are per-circle
+  subscribers: [refreshSubs, refreshMap, refreshTokens, refreshHealth, refreshOutlook],
   tokens:      [refreshTokens],
+  outlook:     [refreshOutlook, refreshMap],
+  // stage ticks (download x/y, launch n/m) only move the busy tag - no map redraw
+  outlook_progress: [refreshOutlook],
   stats:       [refreshHealth],
   changed:     [refreshAll],
 };

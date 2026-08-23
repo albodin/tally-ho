@@ -322,6 +322,255 @@ def test_download_gfs_cycle_no_box():
     assert download_gfs_cycle(Config(), None) == []
 
 
+def test_cube_cache_parallel_loads_and_per_key_dedup(tmp_path):
+    # _CubeCache semantics via a fake loader: distinct keys scan CONCURRENTLY
+    # (the old lock-across-load design serialized them - and the barrier here
+    # would deadlock), same-key misses pay the scan once, failures are
+    # remembered as absent without rescanning.
+    import threading as th
+
+    from windfall.gfs import GribFileInfo, HerbieGFSSource
+
+    cfg = Config()
+    cfg.gfs.path = str(tmp_path)
+    src = HerbieGFSSource(cfg)
+    loads: list[str] = []
+    loads_lock = th.Lock()
+    barrier = th.Barrier(2)
+
+    class FakeCube:
+        nbytes = 1024                     # the cache budgets by cube size
+
+    def fake_load(info, lat, lon):
+        with loads_lock:
+            loads.append(info.path)
+        if info.path in ("A", "B"):
+            barrier.wait(timeout=5.0)     # A and B must be in-flight together
+        return FakeCube() if info.path != "D" else None
+
+    src._load_cube = fake_load
+    info = {p: GribFileInfo(path=p, cycle=T0, fxx=i)
+            for i, p in enumerate(("A", "B", "C", "D"))}
+
+    got: dict[str, object] = {}
+    threads = [th.Thread(target=lambda p=p: got.setdefault(p, src._cube(info[p], 45.0, 7.0)))
+               for p in ("A", "B")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert got["A"] is not None and got["B"] is not None
+    assert sorted(loads) == ["A", "B"]
+
+    # eight concurrent misses on one new key -> exactly one load, shared result
+    threads = [th.Thread(target=lambda: got.setdefault("C", src._cube(info["C"], 45.0, 7.0)))
+               for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert loads.count("C") == 1 and got["C"] is not None
+    # a hit returns the cached cube without another load
+    assert src._cube(info["C"], 45.0, 7.0) is got["C"]
+    assert loads.count("C") == 1
+
+    # a failed load marks the bucket absent: no rescan on the next ask
+    assert src._cube(info["D"], 45.0, 7.0) is None
+    assert src._cube(info["D"], 45.0, 7.0) is None
+    assert loads.count("D") == 1
+
+
+def test_download_gfs_cycle_reports_progress(tmp_path, monkeypatch):
+    # Fake herbie so the download pool runs offline: progress_cb ticks once
+    # per forecast hour with completed-of-total counts, and a raising callback
+    # is swallowed rather than sinking the pass.
+    import sys
+    import types
+    from pathlib import Path
+
+    from windfall.geo import BBox
+    from windfall.gfs import download_gfs_cycle
+
+    class FakeHerbie:
+        def __init__(self, date, model=None, product=None, fxx=0, save_dir=None,
+                     priority=None):
+            self.fxx, self.save_dir = fxx, save_dir
+            self.grib = self.idx = "https://example/found"
+
+        def download(self, levels, overwrite=False):
+            p = Path(self.save_dir) / f"f{self.fxx:03d}.grib2"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+            return p
+
+    fake = types.ModuleType("herbie")
+    fake.Herbie = FakeHerbie
+    fake.HerbieLatest = None                 # unused: run_date pins the cycle
+    monkeypatch.setitem(sys.modules, "herbie", fake)
+
+    ticks = []
+    out = download_gfs_cycle(
+        Config(), BBox(44, 6, 46, 8), fxx=[0, 3, 6],
+        run_date=datetime(2026, 6, 7, 0, 0), dest=tmp_path,
+        progress_cb=lambda done, total: ticks.append((done, total)))
+    assert len(out) == 3
+    assert ticks == [(1, 3), (2, 3), (3, 3)]
+
+    def boom(done, total):
+        raise RuntimeError("UI went away")
+
+    out = download_gfs_cycle(
+        Config(), BBox(44, 6, 46, 8), fxx=[0, 3],
+        run_date=datetime(2026, 6, 7, 0, 0), dest=tmp_path, progress_cb=boom)
+    assert len(out) == 2
+
+
+def test_download_gfs_cycle_stages_then_promotes(tmp_path, monkeypatch):
+    # Herbie streams byte ranges straight into its target file, so downloads
+    # write under .staging/ (invisible to scan_inventory) and are renamed into
+    # dest only when complete; a re-run for the same cycle skips forecast
+    # hours whose promoted file already exists instead of re-downloading.
+    import sys
+    import types
+    from pathlib import Path
+
+    from windfall.geo import BBox
+    from windfall.gfs import download_gfs_cycle, staging_dir
+
+    downloads = []
+
+    class FakeHerbie:
+        def __init__(self, date, model=None, product=None, fxx=0, save_dir=None,
+                     priority=None):
+            self.fxx, self.save_dir = fxx, Path(save_dir)
+            self.grib = self.idx = "https://example/found"
+
+        def get_localFilePath(self, levels):
+            return (self.save_dir / "gfs" / "20260607"
+                    / f"subset_x__gfs.t00z.pgrb2.0p25.f{self.fxx:03d}")
+
+        def download(self, levels, overwrite=False):
+            downloads.append(self.fxx)
+            assert self.save_dir == staging_dir(tmp_path)
+            p = self.get_localFilePath(levels)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+            return p
+
+    fake = types.ModuleType("herbie")
+    fake.Herbie = FakeHerbie
+    fake.HerbieLatest = None
+    monkeypatch.setitem(sys.modules, "herbie", fake)
+
+    kw = dict(fxx=[0, 3], run_date=datetime(2026, 6, 7, 0, 0), dest=tmp_path)
+    out = download_gfs_cycle(Config(), BBox(44, 6, 46, 8), **kw)
+    assert sorted(p.name[-4:] for p in out) == ["f000", "f003"]
+    assert all(staging_dir(tmp_path) not in p.parents for p in out)
+    assert all(p.exists() for p in out)
+    assert not [p for p in staging_dir(tmp_path).rglob("*") if p.is_file()]
+
+    out2 = download_gfs_cycle(Config(), BBox(44, 6, 46, 8), **kw)
+    assert sorted(out2) == sorted(out)
+    assert sorted(downloads) == [0, 3]    # second run promoted nothing new
+
+
+def test_download_gfs_cycle_skips_unpublished_hours(tmp_path, monkeypatch, caplog):
+    # A cycle publishes over ~1-2 h, so the outlook's tail hours routinely
+    # aren't at any source yet when f000 is. Herbie reports that as grib/idx
+    # None; the hour is skipped with an INFO line (not an ERROR traceback),
+    # never downloaded, and still counted in the progress callback. The
+    # downloader also restricts Herbie to the NODD cloud mirrors: without a
+    # priority list Herbie falls through to NCAR RDA, which has no .idx files
+    # and (2026-08-22) a broken TLS cert that escaped as an exception.
+    import logging
+    import sys
+    import types
+    from pathlib import Path
+
+    from windfall.geo import BBox
+    from windfall.gfs import HERBIE_SOURCES, download_gfs_cycle
+
+    seen_priority, downloads = [], []
+
+    class FakeHerbie:
+        def __init__(self, date, model=None, product=None, fxx=0, save_dir=None,
+                     priority=None):
+            seen_priority.append(priority)
+            self.fxx, self.save_dir = fxx, Path(save_dir)
+            found = fxx < 6           # f006 not published at any mirror yet
+            self.grib = "https://example/grib" if found else None
+            self.idx = "https://example/idx" if found else None
+
+        def get_localFilePath(self, levels):
+            return (self.save_dir / "gfs" / "20260607"
+                    / f"subset_x__gfs.t00z.pgrb2.0p25.f{self.fxx:03d}")
+
+        def download(self, levels, overwrite=False):
+            downloads.append(self.fxx)
+            p = self.get_localFilePath(levels)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+            return p
+
+    fake = types.ModuleType("herbie")
+    fake.Herbie = FakeHerbie
+    fake.HerbieLatest = None
+    monkeypatch.setitem(sys.modules, "herbie", fake)
+
+    ticks = []
+    with caplog.at_level(logging.INFO, logger="windfall.gfs"):
+        out = download_gfs_cycle(
+            Config(), BBox(44, 6, 46, 8), fxx=[0, 3, 6],
+            run_date=datetime(2026, 6, 7, 0, 0), dest=tmp_path,
+            progress_cb=lambda done, total: ticks.append((done, total)))
+    assert sorted(p.name[-4:] for p in out) == ["f000", "f003"]
+    assert sorted(downloads) == [0, 3]
+    assert ticks == [(1, 3), (2, 3), (3, 3)]
+    assert seen_priority == [HERBIE_SOURCES] * 3
+    assert "ncar_rda" not in HERBIE_SOURCES and "nomads" not in HERBIE_SOURCES
+    skip = [r for r in caplog.records if "not published yet" in r.getMessage()]
+    assert [r.levelno for r in skip] == [logging.INFO]
+    assert "fxx=6h" in skip[0].getMessage()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_scan_inventory_skips_staging(tmp_path):
+    from windfall.gfs import scan_inventory, staging_dir
+    day = tmp_path / "gfs" / "20260609"
+    day.mkdir(parents=True)
+    (day / "subset_x__gfs.t06z.pgrb2.0p25.f000").write_bytes(b"")
+    part = staging_dir(tmp_path) / "gfs" / "20260609"
+    part.mkdir(parents=True)
+    (part / "subset_x__gfs.t06z.pgrb2.0p25.f003").write_bytes(b"")  # in flight
+    assert [i.fxx for i in scan_inventory(tmp_path)] == [0]
+
+
+def test_promote_staged_and_prune_staging(tmp_path):
+    import os
+
+    from windfall.gfs import promote_staged, prune_staging, staging_dir
+
+    stage_day = staging_dir(tmp_path) / "gfs" / "20260609"
+    stage_day.mkdir(parents=True)
+    local = stage_day / "subset_x__gfs.t06z.pgrb2.0p25.f000"
+    local.write_bytes(b"x")
+    final = promote_staged(local, tmp_path)
+    assert final == tmp_path / "gfs" / "20260609" / local.name
+    assert final.exists() and not local.exists()
+
+    # prune: stale leftovers (and the dirs they emptied) go, fresh ones stay
+    old = stage_day / "subset_x__gfs.t00z.pgrb2.0p25.f006"
+    old.write_bytes(b"partial")
+    os.utime(old, (0, 0))
+    fresh = staging_dir(tmp_path) / "hrrr" / "20260609" / "subset_y__hrrr.t01z.wrfprsf00.grib2"
+    fresh.parent.mkdir(parents=True)
+    fresh.write_bytes(b"x")
+    assert prune_staging(tmp_path, keep_hours=1.0) == 1
+    assert not old.exists() and not stage_day.exists()
+    assert fresh.exists()
+    assert prune_staging(tmp_path, keep_hours=0.0) == 0   # disabled -> no-op
+
+
 def test_download_gfs_cycle_without_herbie(tmp_path, monkeypatch):
     # herbie unavailable → graceful empty result, no raise. Simulated by
     # poisoning sys.modules so the test holds whether or not herbie is
@@ -654,3 +903,105 @@ def test_cube_pair_batch_shared_column():
     su, sv = pair.batch(same_lat, same_lon, aa, 0.0, shared=True)
     assert np.allclose(eu, su, atol=1e-12)
     assert np.allclose(ev, sv, atol=1e-12)
+
+
+def test_parse_grib_path_is_product_agnostic():
+    """The outlook downloads a coarser product (pgrb2.0p50) into its own dir;
+    the filename inventory must parse it identically to 0p25."""
+    from windfall.gfs import parse_grib_path
+
+    info = parse_grib_path(
+        "/data/gfs-outlook/gfs/20260719/subset_ab12__gfs.t06z.pgrb2.0p50.f072")
+    assert info is not None
+    assert info.cycle == datetime(2026, 7, 19, 6, 0, tzinfo=timezone.utc)
+    assert info.fxx == 72
+    assert info.valid_time == datetime(2026, 7, 22, 6, 0, tzinfo=timezone.utc)
+
+
+def test_cycle_coverage_newest_cycle_only():
+    from windfall.gfs import cycle_coverage, parse_grib_path
+
+    assert cycle_coverage([]) is None
+    files = [
+        "/c/gfs/20260718/subset__gfs.t18z.pgrb2.0p50.f000",
+        "/c/gfs/20260718/subset__gfs.t18z.pgrb2.0p50.f078",   # old cycle, far reach
+        "/c/gfs/20260719/subset__gfs.t00z.pgrb2.0p50.f000",
+        "/c/gfs/20260719/subset__gfs.t00z.pgrb2.0p50.f048",
+    ]
+    infos = [parse_grib_path(f) for f in files]
+    cov = cycle_coverage(infos)
+    assert cov is not None
+    cycle, max_valid = cov
+    # the newest cycle wins even though the older one's f078 reaches further
+    assert cycle == datetime(2026, 7, 19, 0, 0, tzinfo=timezone.utc)
+    assert max_valid == datetime(2026, 7, 21, 0, 0, tzinfo=timezone.utc)
+
+
+def test_herbie_source_path_override(tmp_path):
+    """A second source instance reads its own cache dir (the outlook's), not
+    cfg.gfs.path."""
+    from windfall.config import Config
+    from windfall.gfs import HerbieGFSSource
+
+    other = tmp_path / "gfs-outlook" / "gfs" / "20260719"
+    other.mkdir(parents=True)
+    (other / "subset__gfs.t00z.pgrb2.0p50.f000").touch()
+    (other / "subset__gfs.t00z.pgrb2.0p50.f006").touch()
+
+    src = HerbieGFSSource(Config(), path=tmp_path / "gfs-outlook")
+    cov = src.coverage()
+    assert cov is not None
+    assert cov[0] == datetime(2026, 7, 19, 0, 0, tzinfo=timezone.utc)
+    assert cov[1] == datetime(2026, 7, 19, 6, 0, tzinfo=timezone.utc)
+    # default path (cfg.gfs.path) sees nothing of the outlook cache
+    assert HerbieGFSSource(Config(), path=tmp_path / "empty").coverage() is None
+
+
+def test_scan_inventory_filters_by_product(tmp_path):
+    """Two products sharing one cache dir (the live 0p25 + the outlook 0p50)
+    must inventory independently - a cycle mixing grids would interpolate
+    between different resolutions."""
+    from windfall.config import Config
+    from windfall.gfs import HerbieGFSSource, scan_inventory
+
+    d = tmp_path / "gfs" / "20260719"
+    d.mkdir(parents=True)
+    (d / "subset_a__gfs.t00z.pgrb2.0p25.f000").touch()
+    (d / "subset_b__gfs.t00z.pgrb2.0p25.f012").touch()
+    (d / "subset_c__gfs.t06z.pgrb2.0p50.f000").touch()
+    (d / "subset_d__gfs.t06z.pgrb2.0p50.f072").touch()
+
+    assert len(scan_inventory(tmp_path)) == 4                      # no filter
+    fine = scan_inventory(tmp_path, "pgrb2.0p25")
+    coarse = scan_inventory(tmp_path, "pgrb2.0p50")
+    assert {i.fxx for i in fine} == {0, 12}
+    assert {i.fxx for i in coarse} == {0, 72}
+    assert all(i.product == "pgrb2.0p25" for i in fine)
+
+    # per-product coverage: the 0p25 source must not see the 0p50 cycle's reach
+    live = HerbieGFSSource(Config(), path=tmp_path, product="pgrb2.0p25")
+    outlook = HerbieGFSSource(Config(), path=tmp_path, product="pgrb2.0p50")
+    assert live.coverage()[1] == datetime(2026, 7, 19, 12, 0, tzinfo=timezone.utc)
+    assert outlook.coverage()[1] == datetime(2026, 7, 22, 6, 0, tzinfo=timezone.utc)
+
+
+def test_prune_grib_cache_is_product_scoped(tmp_path):
+    """The outlook's aggressive pruning in a shared dir must only eat its own
+    product's cycles - the live cache (or a backtest archive) stays."""
+    from windfall.gfs import prune_grib_cache
+
+    d = tmp_path / "gfs" / "20260607"
+    d.mkdir(parents=True)
+    old_fine = d / "subset_a__gfs.t06z.pgrb2.0p25.f003"
+    old_coarse = d / "subset_b__gfs.t06z.pgrb2.0p50.f003"
+    old_fine.touch()
+    old_coarse.touch()
+
+    now = datetime(2026, 6, 10, 20, 0, tzinfo=timezone.utc)
+    assert prune_grib_cache(tmp_path, keep_hours=48.0, now=now,
+                            product="pgrb2.0p50") == 1
+    assert old_fine.exists()          # other product untouched
+    assert not old_coarse.exists()
+    # unscoped prune still sweeps everything (the HRRR/legacy path)
+    assert prune_grib_cache(tmp_path, keep_hours=48.0, now=now) == 1
+    assert not old_fine.exists()

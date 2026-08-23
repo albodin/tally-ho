@@ -27,16 +27,18 @@ from __future__ import annotations
 
 import logging
 import random
+import threading
 import zlib
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable, Optional
 
 from .climatology import Climatology
 from .config import Config
 from .descent import DescentModel, fit_descent, shortcut_descent
-from .ensemble import ensemble_descent, ensemble_preburst
-from .ensemble_vec import ensemble_descent_vec, ensemble_preburst_vec
-from .geo import normalize_lon
+from .ensemble import _mean_point, _quantile, ensemble_descent, ensemble_preburst
+from .ensemble_vec import ensemble_descent_vec, ensemble_preburst_vec, preburst_landings_vec
+from .geo import haversine_km, normalize_lon
 from .integrator import WindFn, integrate_ascent, integrate_descent
 from .models import FlightState, Prediction, PredictionSource
 from .profile import FlightProfile, bias_corrected_wind_fn, blended_wind_fn
@@ -76,8 +78,12 @@ class Predictor:
         self.ground_fn = ground_fn or (lambda lat, lon: 0.0)
         self.gfs_source = gfs_source
         self.climatology = climatology
-        # (serial, kind) -> (sonde_t, dlat, dlon, radius_km) of the last ensemble
+        # (serial, kind) -> (sonde_t, dlat, dlon, radius_km) of the last ensemble.
+        # Locked: the host app runs predictions on a pool of worker threads
+        # (one flight per thread at a time, but different flights concurrently),
+        # and the eviction loop is not safe under concurrent mutation.
         self._ens_cache: dict[tuple[str, str], tuple[float, float, float, float]] = {}
+        self._ens_lock = threading.Lock()
 
     def predict_for_flight(self, flight: Flight, now: datetime | None = None) -> Prediction | None:
         """State-dispatching entry point: a descent prediction once burst has
@@ -434,7 +440,8 @@ class Predictor:
         time, so per-frame predictions stay cheap between refreshes."""
         key = (flight.serial, kind)
         t_now = flight.last_t if flight.last_t is not None else 0.0
-        cached = self._ens_cache.get(key)
+        with self._ens_lock:
+            cached = self._ens_cache.get(key)
         if cached is not None and abs(t_now - cached[0]) < self.cfg.ensemble.min_interval_seconds:
             return cached[1], cached[2], cached[3]
         ens = run(random.Random(self._seed(flight)))
@@ -443,9 +450,125 @@ class Predictor:
             return (cached[1], cached[2], cached[3]) if cached else None
         dlat = ens.lat - det_lat
         dlon = (ens.lon - det_lon + 180.0) % 360.0 - 180.0
-        # evict oldest entries rather than clear(): a full clear would force a
-        # synchronized ensemble recompute across every active flight at once
-        while len(self._ens_cache) > 512:
-            self._ens_cache.pop(next(iter(self._ens_cache)))
-        self._ens_cache[key] = (t_now, dlat, dlon, ens.radius_km)
+        with self._ens_lock:
+            # evict oldest entries rather than clear(): a full clear would force
+            # a synchronized ensemble recompute across every active flight at once
+            while len(self._ens_cache) > 512:
+                self._ens_cache.pop(next(iter(self._ens_cache)))
+            self._ens_cache[key] = (t_now, dlat, dlon, ens.radius_km)
         return dlat, dlon, ens.radius_km
+
+
+@dataclass(slots=True)
+class LaunchPrediction:
+    """Full-flight prediction of a *hypothetical* ground launch (the future
+    outlook), including the raw ensemble member landings so callers can score
+    "fraction of members inside a circle" against arbitrary points - the
+    mean + radius alone can't answer that."""
+
+    launch_lat: float
+    launch_lon: float
+    launch_time: datetime
+    land_lat: float                       # ensemble mean when enough members landed
+    land_lon: float
+    land_eta: datetime
+    radius_km: float                      # quantile member spread (radius_scale applied)
+    n_members: int                        # members that landed
+    n_requested: int                      # probability denominator
+    burst_lat: float
+    burst_lon: float
+    burst_alt: float
+    path: list                            # [(lat, lon, alt), ...] ascent + descent
+    members: list                         # [(lat, lon), ...] raw member landings
+
+
+def predict_launch(
+    *,
+    lat: float,
+    lon: float,
+    alt: float,
+    launch_time: datetime,
+    cfg: Config,
+    ground_fn: GroundFn,
+    wind_fn: WindFn | None,
+    profile: FlightProfile,
+    ascent_rate: float = 5.0,
+    burst_alt: float = 30_000.0,
+    descent_b: float | None = None,
+    n_members: int | None = None,
+    seed: int | None = None,
+) -> LaunchPrediction | None:
+    """Fly a hypothetical launch from ground at ``launch_time``:
+    :func:`predict_preburst`'s ascent + burst + descent, minus the live-flight
+    state. ``wind_fn`` must be a 4-D field anchored at ``launch_time`` (sim
+    time 0), e.g. ``HerbieGFSSource.outlook_field``; ``profile`` supplies the
+    density column (and winds where the field is unavailable). Returns None
+    when neither the deterministic flight nor enough ensemble members produce
+    a landing."""
+    if profile is None or profile.is_empty():
+        return None
+    if burst_alt <= alt + 500.0:
+        return None
+    b = descent_b if descent_b is not None else cfg.descent.default_b
+    ascent_path: list = []
+    b_lat, b_lon, t_ascent = integrate_ascent(
+        lat=lat, lon=lon, alt=alt, burst_alt=burst_alt,
+        ascent_rate=ascent_rate, profile=profile, cfg=cfg.integrator,
+        path_out=ascent_path,
+        path_max_points=max(8, cfg.predict.path_max_points // 2),
+        wind_fn=wind_fn,
+    )
+    descent = DescentModel(b=b, residual_mps=0.0, n_points=0)
+    landing = integrate_descent(
+        lat=b_lat, lon=b_lon, alt=burst_alt,
+        t0=launch_time + timedelta(seconds=t_ascent),
+        profile=profile, descent=descent, ground_fn=ground_fn,
+        cfg=cfg.integrator, capture_path=True,
+        path_max_points=cfg.predict.path_max_points,
+        wind_fn=wind_fn, t_offset_s=t_ascent,
+    )
+
+    n = n_members if n_members is not None else cfg.ensemble.n_members_preburst
+    members: list[tuple[float, float]] = []
+    etas: list[datetime] = []
+    n_req = 0
+    if cfg.ensemble.enabled and n >= 2:
+        landings, n_req = preburst_landings_vec(
+            lat=lat, lon=lon, alt=alt, t0=launch_time, burst_alt=burst_alt,
+            ascent_rate=ascent_rate, default_b=b, profile=profile,
+            ground_fn=ground_fn, cfg=cfg, wind_fn=wind_fn,
+            rng=random.Random(seed), n=n,
+        )
+        members = [(la, lo) for la, lo, _ in landings]
+        etas = sorted(eta for _, _, eta in landings)
+
+    enough = n_req > 0 and len(members) >= max(3, n_req // 4)
+    if enough:
+        land_lat, land_lon = _mean_point(members)
+        dists = sorted(haversine_km(land_lat, land_lon, la, lo) for la, lo in members)
+        radius = round(max(cfg.uncertainty.base_km,
+                           _quantile(dists, cfg.ensemble.quantile)
+                           * cfg.uncertainty.radius_scale), 2)
+        eta = landing.eta if landing.ok else etas[len(etas) // 2]
+    elif landing.ok:
+        land_lat, land_lon = landing.lat, landing.lon
+        radius = uncertainty_radius_km(
+            sim_seconds=landing.sim_seconds + t_ascent,
+            measured_fraction=0.0,   # the whole column is model winds
+            fit_residual_mps=2.0,    # no descent observed → inflate
+            cfg=cfg.uncertainty,
+        )
+        eta = landing.eta
+    else:
+        return None
+
+    path = ascent_path + (landing.path or []) if landing.ok else ascent_path
+    if landing.ok and path and (land_lat != path[-1][0] or land_lon != path[-1][1]):
+        path[-1] = (land_lat, land_lon, path[-1][2])
+    return LaunchPrediction(
+        launch_lat=lat, launch_lon=lon, launch_time=launch_time,
+        land_lat=land_lat, land_lon=land_lon, land_eta=eta,
+        radius_km=radius, n_members=len(members), n_requested=n_req,
+        burst_lat=b_lat, burst_lon=b_lon, burst_alt=burst_alt,
+        path=path, members=members,
+    )

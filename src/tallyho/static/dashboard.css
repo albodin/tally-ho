@@ -5,9 +5,10 @@
    injected over these at page load from /api/config (dashboard.js loadConfig). */
 :root { --track:#5ad1c8; --path-measured:#4ea1ff; --path-gfs:#a98bff;
         --path-extrapolation:#8b9bb0; --prediction:#ffb454; --landing:#7bd88f;
-        --watch:#7bd88f;
+        --watch:#7bd88f; --outlook:#e07be0; --outlook-path:#e07be0;
         --track-opacity:.85; --path-opacity:.8; --prediction-fill-opacity:.08;
-        --landing-fill-opacity:.35; --watch-opacity:.95; --watch-fill-opacity:.15; }
+        --landing-fill-opacity:.35; --watch-opacity:.95; --watch-fill-opacity:.15;
+        --outlook-fill-opacity:.06; --outlook-path-opacity:.5; }
 header { padding:10px 16px; border-bottom:1px solid var(--line); display:flex;
          align-items:baseline; gap:14px; flex-wrap:wrap; }
 header h1 { font-size:18px; margin:0; }
@@ -21,6 +22,12 @@ table { width:100%; border-collapse:collapse; font-size:13px; }
 th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
 th { color:var(--muted); font-weight:600; }
 tr:hover td { background:#161d26; }
+/* Outlook site-group header rows (tables.js renderOutlookRows): clickable
+   fold/unfold, so they get a panel tint and their own hover lift (the generic
+   tr:hover tint above is nearly identical to var(--panel)). */
+tr.group-row td { background:var(--panel); font-weight:600; cursor:pointer; user-select:none; }
+tr.group-row:hover td { background:#222b38; }
+tr.group-row .caret { display:inline-block; width:1.1em; color:var(--muted); }
 .pill { padding:1px 7px; border-radius:10px; font-size:11px; font-weight:600; }
 .ASCENT{background:#23405f;color:#bcdcff}.FLOAT{background:#3a3357;color:#d5c9ff}
 .DESCENT{background:#5a4020;color:#ffd9a8}.LANDED{background:#244a30;color:#bff0c9}

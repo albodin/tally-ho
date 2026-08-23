@@ -11,6 +11,7 @@ state machine independent of the prediction engine (and of the DEM/GFS).
 
 from __future__ import annotations
 
+import copy
 import enum
 import logging
 from dataclasses import dataclass, field
@@ -123,6 +124,22 @@ class Flight:
             return None
         rates = sorted(self.ascent_rates)
         return rates[len(rates) // 2]
+
+    def snapshot(self) -> "Flight":
+        """A predictor-safe copy for cross-thread use: the tracker keeps
+        mutating the live flight per frame, so a prediction computing on
+        another thread needs its own view. Scalars ride on a shallow copy; the
+        profile is copied bin-by-bin (bins mutate in place); the sample/window
+        lists are shallow-copied - their elements are append-only, never
+        mutated - and ``prev_frame`` is shared (a Frame is immutable once
+        parsed). ~50x cheaper than ``copy.deepcopy`` on a late-flight profile,
+        and it runs on the ingest consumer thread, so cheap matters."""
+        snap = copy.copy(self)
+        snap.profile = self.profile.copy()
+        snap.descent_samples = list(self.descent_samples)
+        snap.alt_window = list(self.alt_window)
+        snap.ascent_rates = list(self.ascent_rates)
+        return snap
 
     def to_row(self) -> dict:
         return {
@@ -246,6 +263,13 @@ class FlightTracker:
     def get(self, serial: str) -> Flight | None:
         key = self._active_key.get(serial)
         return self.flights.get(key) if key else None
+
+    def active_serials(self) -> frozenset:
+        """Serials with any in-memory flight, LANDED husks included - the set
+        an ingest gate should always admit: late ground pings (landing
+        refinement), serial-reuse detection, and resume-after-silence all need
+        those frames even when the sonde sits outside the caller's region."""
+        return frozenset(self._active_key)
 
     def check_timeouts(self, now: datetime,
                        hold: "set[str] | None" = None) -> list[tuple[Flight, TrackerEvent]]:

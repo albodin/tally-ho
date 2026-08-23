@@ -27,7 +27,10 @@ import bisect
 import copy
 import logging
 import math
+import os
 import re
+import shutil
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -36,6 +39,7 @@ from typing import Callable
 
 import numpy as np
 
+from . import mmstore
 from .atmosphere import G0, P0_PA, R_D, T0_K, isa_density
 from .config import Config
 from .geo import BBox, normalize_lon
@@ -43,6 +47,21 @@ from .predictor import GFSWindSource
 from .profile import FlightProfile
 
 log = logging.getLogger(__name__)
+
+# Herbie archives to consult, in order: NOAA's NODD cloud mirrors only. They
+# publish the .idx sidecar our level-subset downloads need, serve identical
+# files within minutes of each other, and are what NOAA asks automated
+# pullers to use. Left out on purpose:
+# * nomads - Akamai rate-limits it per IP and answers with a 302 challenge
+#   page (no Location, 718-byte body) that ``requests.head`` reports as ok,
+#   so Herbie calls the file "found" and the subset download then fails.
+#   Observed on ~50% of requests after one outlook pass (2026-08-23).
+# * ncar_rda (GFS) / pando (HRRR) - Herbie's last-resort fallbacks, reached
+#   whenever an hour isn't published yet. RDA has no index files (a hit would
+#   pull the whole ~500 MB GRIB), and on 2026-08-22 it served an expired
+#   self-signed cert, which Herbie doesn't catch: every not-yet-published
+#   hour became a 60-line SSL traceback.
+HERBIE_SOURCES = ["aws", "google", "azure"]
 
 # Typical burst altitudes by sonde type (m), for pre-burst estimates.
 _TYPE_BURST_ALT = {
@@ -141,6 +160,8 @@ _CYCLE_RE = re.compile(r"\.t(\d{2})z\.")
 # GFS subsets carry ``.f003``; HRRR files are ``...wrfprsf03.grib2`` etc.
 _FXX_RE = re.compile(r"(?:\.f|wrf(?:prs|sfc|nat)f)(\d{2,3})(?=$|[._])")
 _DATE_RE = re.compile(r"(20\d{6})")
+# GFS product token, e.g. "pgrb2.0p25" / "pgrb2.0p50"; HRRR names carry none.
+_PRODUCT_RE = re.compile(r"pgrb2[a-z]*\.\d+p\d+")
 
 
 @dataclass(slots=True, frozen=True)
@@ -150,6 +171,7 @@ class GribFileInfo:
     path: str
     cycle: datetime          # run time, tz-aware UTC
     fxx: int                 # forecast hour
+    product: str | None = None   # "pgrb2.0p25" etc.; None when the name has no token
 
     @property
     def valid_time(self) -> datetime:
@@ -157,7 +179,8 @@ class GribFileInfo:
 
 
 def parse_grib_path(path) -> GribFileInfo | None:
-    """Parse cycle date/hour + forecast hour from a Herbie-style GRIB path,
+    """Parse cycle date/hour + forecast hour (+ product token) from a
+    Herbie-style GRIB path,
     e.g. ``.../gfs/20260609/subset_ab12__gfs.t06z.pgrb2.0p25.f003``. The date
     usually lives in the parent directory name; the *last* date-looking token in
     the path is the one nearest the file. Returns None if it doesn't parse."""
@@ -172,8 +195,10 @@ def parse_grib_path(path) -> GribFileInfo | None:
         day = datetime.strptime(dates[-1], "%Y%m%d").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
+    m_prod = _PRODUCT_RE.search(name)
     return GribFileInfo(path=s, cycle=day + timedelta(hours=int(m_cyc.group(1))),
-                        fxx=int(m_fxx.group(1)))
+                        fxx=int(m_fxx.group(1)),
+                        product=m_prod.group(0) if m_prod else None)
 
 
 def select_bracketing(
@@ -212,6 +237,18 @@ def select_bracketing(
     lo = before[-1] if before else cands[0]
     hi = after[0] if after else cands[-1]
     return (lo, hi)
+
+
+def cycle_coverage(infos: list[GribFileInfo]) -> tuple[datetime, datetime] | None:
+    """``(cycle, max valid_time)`` of the newest cycle in the inventory, or
+    None when it is empty. Callers planning predictions at future times must
+    check this: :func:`select_bracketing` *clamps* past the last forecast hour
+    (winds held constant) rather than erroring, so a query beyond the horizon
+    would silently use stale winds."""
+    if not infos:
+        return None
+    cycle = max(i.cycle for i in infos)
+    return (cycle, max(i.valid_time for i in infos if i.cycle == cycle))
 
 
 # ---- 4-D wind field (pure numpy interpolation, testable offline) -----------
@@ -283,6 +320,10 @@ class WindCube:
     # ``lats``/``lons`` hold the grid's regular y/x axes in METRES and ``proj``
     # maps (lat_deg, lon_deg) -> (y_m, x_m). All interpolation logic is shared.
     proj: Callable[[float, float], "tuple[float, float]"] | None = None
+    # Arrays are memory-mapped from a cube-store sidecar: file-backed pages
+    # shared by every process and reclaimable by the kernel, so the cache
+    # weighs them at zero against its memory budget (see _CubeCache).
+    mmapped: bool = False
 
     @classmethod
     def from_grid(cls, *, valid_time, lats, lons, heights, u, v,
@@ -362,6 +403,14 @@ class WindCube:
             uu += w * self.u[:, i, j]
             vv += w * self.v[:, i, j]
         return h, uu, vv
+
+    @property
+    def nbytes(self) -> int:
+        """Resident size of the decoded grids - what the cube cache budgets."""
+        n = self.heights.nbytes + self.u.nbytes + self.v.nbytes
+        if self.temp_k is not None:
+            n += self.temp_k.nbytes
+        return n
 
     def column(self, lat: float, lon: float) -> list[GFSLevel]:
         """The horizontally-interpolated level column at a point."""
@@ -656,44 +705,286 @@ class StaticGFSSource(GFSWindSource):
         return lambda la, lo, alt, sim_t: prof.wind(alt)
 
 
-def scan_inventory(path: Path) -> list[GribFileInfo]:
+def scan_inventory(path: Path, product: str | None = None) -> list[GribFileInfo]:
     """Cycle/forecast-hour inventory of every GRIB under ``path``, parsed
-    from filenames alone (shared by the GFS and HRRR sources)."""
+    from filenames alone (shared by the GFS and HRRR sources). ``product``
+    filters to one GFS product token - this is what lets the live 0p25 cache
+    and the outlook's coarser extended-horizon files share one directory
+    without their cycles mixing."""
     infos: list[GribFileInfo] = []
     try:
         if path.exists():
             for p in path.rglob("*"):
-                if not p.is_file() or p.suffix == ".idx":
+                # skip Herbie .idx sidecars, cube-store internals (the
+                # ``<grib>.cube.lock`` file and anything inside ``<grib>.cube/``
+                # inherit GRIB-parseable names from the file they shadow), and
+                # in-flight downloads staging under ``.staging/`` - those only
+                # become visible via promote_staged()'s rename, so a reader
+                # can never decode a half-written file
+                if (not p.is_file() or p.suffix in (".idx", ".lock")
+                        or p.parent.suffix == ".cube"
+                        or _STAGING_DIR in p.parts):
                     continue
                 info = parse_grib_path(p)
-                if info is not None:
+                if info is not None and (product is None or info.product == product):
                     infos.append(info)
     except OSError:
         log.exception("failed to scan GRIB inventory at %s", path)
     return infos
 
 
-class HerbieGFSSource(GFSWindSource):
+# ---- cube store (decode once, mmap everywhere) -----------------------------
+
+_CUBE_VARS = ("heights", "u", "v", "temp_k")
+
+
+def cube_store_dir(grib_path: str | Path) -> Path:
+    """Sidecar directory holding a GRIB file's decoded cube."""
+    return Path(str(grib_path) + ".cube")
+
+
+def save_cube_store(grib_path: str | Path, cube: WindCube) -> bool:
+    """Persist a decoded global cube next to its GRIB, stacked as one float32
+    ``fields.npy`` (float32 out-resolves GRIB's own packing, at half the disk
+    and page cache). False when the dir isn't writable - caller keeps the
+    in-RAM cube."""
+    if cube.proj is not None:      # projected grids (HRRR) are never stored
+        return False
+    fields = [getattr(cube, name) for name in _CUBE_VARS]
+    names = [n for n, f in zip(_CUBE_VARS, fields) if f is not None]
+    stack = np.stack([np.asarray(f, dtype=np.float32)
+                      for f in fields if f is not None])
+    meta = {
+        "valid_time": cube.valid_time.isoformat(),
+        "vars": names,
+        "pressure_pa": (None if cube.pressure_pa is None
+                        else [float(x) for x in cube.pressure_pa]),
+        **mmstore.src_stamp(grib_path),
+    }
+    return mmstore.save_dir(cube_store_dir(grib_path),
+                            {"fields": stack, "lats": cube.lats,
+                             "lons": cube.lons}, meta)
+
+
+def load_cube_store(grib_path: str | Path) -> WindCube | None:
+    """The stored cube for a GRIB file, arrays memory-mapped read-only, or
+    None when there is no sidecar (or it predates a re-download of the GRIB)."""
+    stamp = mmstore.src_stamp(grib_path)
+    if not stamp:       # GRIB unreadable/gone - the sidecar can't be trusted
+        return None
+    loaded = mmstore.load_dir(cube_store_dir(grib_path), expect=stamp)
+    if loaded is None:
+        return None
+    meta, arrays = loaded
+    try:
+        fields = arrays["fields"]
+        by_name = dict(zip(meta["vars"], fields))
+        pressure = meta.get("pressure_pa")
+        return WindCube(
+            valid_time=datetime.fromisoformat(meta["valid_time"]),
+            lats=np.array(arrays["lats"], dtype=float),
+            lons=np.array(arrays["lons"], dtype=float),
+            heights=by_name["heights"], u=by_name["u"], v=by_name["v"],
+            temp_k=by_name.get("temp_k"),
+            pressure_pa=None if pressure is None else np.asarray(pressure, dtype=float),
+            mmapped=True,
+        )
+    except (KeyError, ValueError):
+        return None
+
+
+def prune_cube_stores(path: Path) -> int:
+    """Delete ``*.cube`` sidecars whose GRIB is gone (pruned by another
+    product's sweep, or removed by hand). Safe regardless of product scoping:
+    a sidecar without its source can never validate its stamp again."""
+    n = 0
+    try:
+        stores = [p for p in path.rglob("*.cube") if p.is_dir()]
+        # a save interrupted mid-write (worker killed) leaves its tmp dir; the
+        # pid in the name is gone, so nothing else will ever clean it
+        stale_tmp = [p for p in path.rglob("*.cube.tmp*") if p.is_dir()]
+    except OSError:
+        return 0
+    for tmp in stale_tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+    for store in stores:
+        if not store.with_name(store.name[:-len(".cube")]).exists():
+            shutil.rmtree(store, ignore_errors=True)
+            n += 1
+    return n
+
+
+class _CubeCache:
+    """Thread-safe (file, window-bucket) -> WindCube cache shared by the
+    Herbie sources. The lock guards only the bookkeeping dicts; the GRIB scan
+    itself runs *unlocked*, deduplicated per key by an in-flight event - so
+    concurrent misses on the same key pay the multi-second cfgrib scan once,
+    while misses on different files/buckets scan in parallel. (One lock held
+    across the whole load convoyed the outlook's launch pool - and every live
+    prediction queued behind it - into a single serial loader, 2026-07-20.)
+
+    Hosts set ``_CUBE_TTL_S`` (lease-by-use lifetime: every hit re-stamps its
+    cube; a cube nothing touched for the TTL unloads), ``_CUBE_CACHE_MAX`` (OOM
+    backstop, LRU-evicted) and ``_ABSENT_MAX``, override
+    ``_cube_budget_bytes()`` to bound the resident set by memory rather than by
+    count, and call ``_init_cube_cache()`` from ``__init__``. ``_CUBE_HOLD_S``
+    protects the actively-sampled working set from budget trims (see
+    ``_evict``)."""
+
+    _CUBE_HOLD_S = 120.0
+
+    def _cube_budget_bytes(self) -> float:
+        """Bytes of decoded cube to keep resident. Hosts override from config;
+        unbounded here so the count cap alone applies."""
+        return float("inf")
+
+    def _init_cube_cache(self) -> None:
+        self._cubes: dict[tuple, WindCube] = {}
+        self._used_at: dict[tuple, float] = {}   # key -> monotonic last touch
+        self._cube_bytes = 0                     # resident total, for the budget
+        # Buckets that yielded no cube (window off-grid, unreadable file):
+        # kept out of _cubes so real cubes never get evicted to re-discover a
+        # known-empty bucket with another full-file scan. Critical for HRRR:
+        # a flight outside the CONUS grid would otherwise re-scan gigabyte
+        # files on every prediction.
+        self._absent: dict[tuple, bool] = {}
+        self._loading: dict[tuple, threading.Event] = {}
+        self._cube_lock = threading.Lock()
+
+    def _cached_cube(self, key: tuple, load) -> WindCube | None:
+        """The cube for ``key``, loading it via ``load()`` (a no-arg callable
+        returning WindCube | None) on a miss."""
+        while True:
+            with self._cube_lock:
+                if key in self._absent:
+                    return None
+                cube = self._cubes.pop(key, None)
+                if cube is not None:
+                    self._cubes[key] = cube   # LRU: a hit refreshes recency...
+                    self._used_at[key] = time.monotonic()  # ...and renews the lease
+                    return cube
+                ev = self._loading.get(key)
+                if ev is None:
+                    self._loading[key] = ev = threading.Event()
+                    break                     # this thread is the loader
+            # Another thread is scanning this key: wait it out, then re-check
+            # the cache. Normally that's a hit; if the load failed (absent) or
+            # the cube was already evicted, the loop resolves it afresh.
+            ev.wait()
+        cube = None
+        try:
+            cube = load()
+        finally:
+            with self._cube_lock:
+                if cube is None:
+                    self._mark_absent(key)
+                else:
+                    self._evict()
+                    self._cubes[key] = cube
+                    self._used_at[key] = time.monotonic()
+                    self._cube_bytes += self._weight(cube)
+                del self._loading[key]
+                ev.set()
+        return cube
+
+    @staticmethod
+    def _weight(cube: WindCube) -> int:
+        """What a cube costs against the memory budget: its arrays for an
+        in-RAM cube, nothing for a memory-mapped one - mapped pages are shared
+        page cache the kernel reclaims under pressure, not anonymous memory
+        this process is holding. The count backstop still bounds mapped cubes.
+        getattr: hosts cache duck-typed cubes (HRRR's projected ones, test
+        fakes), which are never mapped."""
+        return 0 if getattr(cube, "mmapped", False) else cube.nbytes
+
+    def _drop(self, key: tuple) -> None:
+        """Unload one cube (call under _cube_lock)."""
+        cube = self._cubes.pop(key, None)
+        if cube is not None:
+            self._cube_bytes -= self._weight(cube)
+        self._used_at.pop(key, None)
+
+    def _evict(self) -> None:
+        """Unload cubes whose lease lapsed - untouched for _CUBE_TTL_S because
+        their flights are over or their cycle was superseded - then trim to the
+        memory budget and the count backstop, least-recently-used first. Called
+        just before an insert, under _cube_lock, so the resident set can exceed
+        the budget by the one cube about to land.
+
+        Cubes touched within _CUBE_HOLD_S are never trimmed, budget
+        notwithstanding: they are the pair the predictions are sampling *right
+        now*, and dropping one buys no memory - the very next access re-decodes
+        it (with its multi-GB transient) and evicts its partner in turn.
+        Observed live once a level-rich 0.25° cube outgrew the budget on its
+        own: four full GRIB decodes per prediction, ~40-110 s each, forever.
+        The budget bounds what sits *idle*; the active working set is the
+        floor below which trimming is self-defeating."""
+        now = time.monotonic()
+        for k in [k for k, t in self._used_at.items() if now - t > self._CUBE_TTL_S]:
+            self._drop(k)
+        budget = self._cube_budget_bytes()
+        while self._cubes and (len(self._cubes) >= self._CUBE_CACHE_MAX
+                               or self._cube_bytes > budget):
+            victim = next((k for k in self._cubes
+                           if now - self._used_at[k] >= self._CUBE_HOLD_S), None)
+            if victim is None:      # everything left is in active use
+                break
+            self._drop(victim)
+
+    def _mark_absent(self, key: tuple) -> None:
+        """Remember a bucket that produced no cube (call under _cube_lock).
+        New download cycles bring new file paths, so a mark never blocks a
+        fresh cycle - it only stops re-scanning a file known to be empty."""
+        while len(self._absent) >= self._ABSENT_MAX:
+            self._absent.pop(next(iter(self._absent)))
+        self._absent[key] = True
+
+
+class HerbieGFSSource(_CubeCache, GFSWindSource):
     """Read downloaded GFS GRIB and serve the 4-D interpolating wind field.
 
     The ``gfs-downloader`` cron writes one cycle's files into ``path`` - level-subset but spatially *global* (GRIB byte ranges are
     per-message). The inventory is scanned from *filenames* (cycle + forecast
-    hour), the two files bracketing the prediction time are loaded into
-    :class:`WindCube`s windowed ``±gfs.window_deg`` around the flight (a global
-    cube is ~1 GB; the window a few MB), and all sampling interpolates - never
-    nearest-file / nearest-gridpoint. Requires cfgrib/xarray (lazy import);
-    degrades to None if unavailable so the predictor falls back to measured
-    winds only."""
+    hour), the two files bracketing the prediction time are decoded into
+    :class:`WindCube`s - by default one whole-grid cube per file, shared by
+    every flight and launch site (``gfs.global_cubes``), or windowed
+    ``±gfs.window_deg`` around a single flight where memory is tighter than
+    CPU. With ``gfs.cube_store`` (default) a decoded cube is written once as a
+    ``.cube`` sidecar next to the GRIB and memory-mapped by every process that
+    wants it - one decode and one physical copy machine-wide, with concurrent
+    misses queueing on a file lock; ``gfs.cube_cache_mb`` bounds whatever
+    still lands in RAM (store off, or an unwritable cache dir). All sampling
+    interpolates - never nearest-file / nearest-gridpoint. Requires
+    cfgrib/xarray (lazy import); degrades to None if unavailable so the
+    predictor falls back to measured winds only."""
 
     _INVENTORY_TTL_S = 60.0
-    _CUBE_CACHE_MAX = 6      # windowed cubes are a few MB each
+    # Cube cache tuning (semantics in _CubeCache): lease-by-use holds exactly
+    # the areas being predicted, sized by the fleet, not by a guess. A fixed
+    # FIFO cap of 6 thrashed here: 16 spread flights re-paid the multi-second
+    # GRIB scan on nearly every prediction (2026-07-18). Since global cubes
+    # (2026-07-20) the real bound is gfs.cube_cache_mb - one key per file, so
+    # the count cap only has to outnumber a cycle's forecast hours.
+    _CUBE_TTL_S = 900.0
+    _CUBE_CACHE_MAX = 256
+    _ABSENT_MAX = 4096       # (file, bucket) marks are just dict keys
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, path: str | Path | None = None,
+                 product: str | None = None):
         self.cfg = cfg
-        self.path = Path(cfg.gfs.path)
-        self._cubes: dict[tuple, WindCube | None] = {}
+        self.path = Path(path if path is not None else cfg.gfs.path)
+        # Filter the inventory to one product token so two sources (the live
+        # 0p25 and the outlook's 0p50) can share a cache dir without a cycle
+        # blending files of different grids. None = accept everything.
+        self.product = product
+        # Shared by the host's prediction pool and the outlook's launch pool:
+        # see _CubeCache for the per-key load dedup. The inventory gets its
+        # own lock so a cheap filename scan is never queued behind cube
+        # bookkeeping.
+        self._init_cube_cache()
         self._inv: list[GribFileInfo] = []
         self._inv_at: float | None = None
+        self._inv_lock = threading.Lock()
 
     # ---- public API --------------------------------------------------------
     def profile_at(self, lat: float, lon: float, when: datetime) -> FlightProfile | None:  # pragma: no cover - needs GRIB
@@ -707,6 +998,27 @@ class HerbieGFSSource(GFSWindSource):
 
     def wind_field(self, lat: float, lon: float, when: datetime):  # pragma: no cover - needs GRIB
         return self._pair(when, lat, lon)
+
+    def coverage(self) -> tuple[datetime, datetime] | None:
+        """``(cycle, max valid_time)`` of the newest cached cycle (see
+        :func:`cycle_coverage`)."""
+        return cycle_coverage(self._inventory())
+
+    def outlook_field(self, lat: float, lon: float, t0: datetime,
+                      select_at: datetime):  # pragma: no cover - needs GRIB
+        """4-D field anchored at ``t0`` but built from the forecast-hour pair
+        bracketing ``select_at``. With 3-hourly extended files a whole ~3 h
+        flight rides one pair; selecting at mid-flight instead of launch keeps
+        the clamped ends of the blend near the flight rather than hours away."""
+        sel = select_bracketing(self._inventory(), select_at,
+                                self.cfg.gfs.publication_latency_hours)
+        if sel is None:
+            return None
+        a = self._cube(sel[0], lat, lon)
+        b = a if sel[1].path == sel[0].path else self._cube(sel[1], lat, lon)
+        if a is None or b is None:
+            return None
+        return CubePairWind(a, b, t0=t0)
 
     def wind_filler(self, lat: float, lon: float, when: datetime):  # pragma: no cover - needs GRIB
         # Lazy: edge-fill is rarely hit on the measured path, so don't read GRIB
@@ -725,12 +1037,13 @@ class HerbieGFSSource(GFSWindSource):
 
     # ---- internals ----------------------------------------------------------
     def _inventory(self) -> list[GribFileInfo]:
-        now = time.monotonic()
-        if self._inv_at is not None and now - self._inv_at < self._INVENTORY_TTL_S:
+        with self._inv_lock:
+            now = time.monotonic()
+            if self._inv_at is not None and now - self._inv_at < self._INVENTORY_TTL_S:
+                return self._inv
+            self._inv = scan_inventory(self.path, self.product)
+            self._inv_at = now
             return self._inv
-        self._inv = scan_inventory(self.path)
-        self._inv_at = now
-        return self._inv
 
     def _pair(self, when: datetime, lat: float, lon: float) -> CubePairWind | None:  # pragma: no cover - needs GRIB
         sel = select_bracketing(self._inventory(), when,
@@ -743,47 +1056,145 @@ class HerbieGFSSource(GFSWindSource):
             return None
         return CubePairWind(a, b, t0=when)
 
-    def _cube(self, info: GribFileInfo, lat: float, lon: float) -> WindCube | None:  # pragma: no cover - needs GRIB
-        # window-bucketed bounded cache, like HerbieHRRRSource: flights within
-        # the same ~1° share a cube, and an unbounded full-file cache of global
-        # grids grows by the gigabyte per forecast hour crossed
-        key = (info.path, round(lat), round(lon))
-        if key in self._cubes:
-            return self._cubes[key]
-        cube = None
+    def _cube_budget_bytes(self) -> float:
+        return max(0.0, self.cfg.gfs.cube_cache_mb) * 1e6
+
+    def _cube(self, info: GribFileInfo, lat: float, lon: float) -> WindCube | None:
+        # With global_cubes the whole grid is decoded once per file and every
+        # flight and launch site shares it - decoding costs the same either
+        # way (cfgrib scans all message headers regardless of the window), so
+        # a per-bucket key just re-pays it for every site more than ~1° from
+        # the last. Windowed mode keeps the old key for memory-tight hosts;
+        # either way the resident set is bounded by gfs.cube_cache_mb.
+        key = ((info.path,) if self.cfg.gfs.global_cubes
+               else (info.path, round(lat), round(lon)))
+        return self._cached_cube(key, lambda: self._load_cube(info, lat, lon))
+
+    def _load_cube(self, info: GribFileInfo, lat: float,
+                   lon: float) -> WindCube | None:  # pragma: no cover - needs GRIB
+        """One cube for a GRIB file: the cube-store sidecar memory-mapped when
+        one exists (or can be written), else decoded straight to RAM. Runs
+        outside the cache lock (see _CubeCache), so distinct files load
+        concurrently."""
+        if not (self.cfg.gfs.global_cubes and self.cfg.gfs.cube_store):
+            return self._decode_cube(info, lat, lon)
+        cube = load_cube_store(info.path)
+        if cube is not None:
+            return cube
+        # One decoder per file machine-wide: concurrent misses - other worker
+        # processes, the outlook sweep racing a live prediction - queue on the
+        # file lock and map the winner's sidecar instead of each decoding and
+        # holding a private copy.
+        with mmstore.locked(str(info.path) + ".cube.lock"):
+            cube = load_cube_store(info.path)
+            if cube is not None:
+                return cube
+            decoded = self._decode_cube(info, lat, lon)
+            if decoded is not None and save_cube_store(info.path, decoded):
+                return load_cube_store(info.path) or decoded
+            return decoded
+
+    def _decode_cube(self, info: GribFileInfo, lat: float,
+                     lon: float) -> WindCube | None:  # pragma: no cover - needs GRIB
+        """One cube decoded from GRIB - the whole grid under ``global_cubes``,
+        else windowed around the flight. DECODE_GATE bounds how many of these
+        multi-hundred-MB decodes run at once in this process."""
         try:
             import xarray as xr
         except ImportError:
             log.warning("xarray/cfgrib not installed; GFS source disabled")
-            self._cubes[key] = None
             return None
+        window = None if self.cfg.gfs.global_cubes else self.cfg.gfs.window_deg
         try:
-            # One open per variable: in GFS pgrb2, HGT/TMP exist on MORE
-            # isobaric levels than UGRD/VGRD, and cfgrib silently drops the
-            # conflicting wind variables when everything is opened through one
-            # typeOfLevel filter. Per-shortName opens can never conflict.
-            grids = {
-                short: self._read_var(xr, info.path, short, lat, lon,
-                                      self.cfg.gfs.window_deg)
-                for short in ("u", "v", "gh", "t")
-            }
-            cube = assemble_cube(info.valid_time, **grids)
+            with mmstore.DECODE_GATE:
+                grids = self._read_vars(xr, info.path, lat, lon, window)
+                if grids is None:
+                    # The file carries HGT/TMP on more isobaric levels than
+                    # UGRD/VGRD, so cfgrib dropped the winds from the combined
+                    # open; per-shortName opens can never conflict. Costs one
+                    # header scan per variable instead of one per file.
+                    grids = {
+                        short: self._read_var(xr, info.path, short, lat, lon, window)
+                        for short in ("u", "v", "gh", "t")
+                    }
+                cube = assemble_cube(info.valid_time, **grids)
             if cube is None:
                 log.warning("GFS file %s has no usable wind levels", info.path)
+            return cube
         except Exception:
             log.exception("failed to load GFS cube from %s", info.path)
-        while len(self._cubes) >= self._CUBE_CACHE_MAX:
-            self._cubes.pop(next(iter(self._cubes)))   # FIFO, keep recent cubes
-        self._cubes[key] = cube
-        return cube
+            return None
 
     @staticmethod
-    def _read_var(xr, path: str, short: str, lat: float, lon: float,
-                  window_deg: float) -> VarGrid | None:  # pragma: no cover - needs GRIB
-        """Read one variable's isobaric (level, lat, lon) grids windowed
-        ``±window_deg`` around the flight, or None when the file doesn't carry
-        it (e.g. pre-TMP downloads). Falls back to the full grid when the
-        window misses it (a regional subset from another deployment)."""
+    def _window(lats: np.ndarray, lons: np.ndarray, lat: float, lon: float,
+                window_deg: float | None):
+        """``(lat_idx, lon_idx, lons)`` for the subgrid to keep, or
+        ``(None, None, lons)`` to keep the whole grid - which is what
+        ``window_deg=None`` (global cubes) and a window that misses the grid
+        entirely (a regional subset from another deployment) both mean."""
+        if window_deg is None:
+            return None, None, lons
+        win = window_indices(lats, lons, lat, lon, window_deg)
+        if win is None:
+            return None, None, lons
+        lat_idx, lon_idx, lons_out = win
+        return lat_idx, lon_idx, lons_out
+
+    @classmethod
+    def _read_vars(cls, xr, path: str, lat: float, lon: float,
+                   window_deg: float | None) -> dict | None:  # pragma: no cover - needs GRIB
+        """All four variables from **one** cfgrib open, or None when the file's
+        levels conflict and they must be read separately.
+
+        Opening per shortName is the safe way to read GFS pgrb2 - HGT/TMP can
+        live on more isobaric levels than UGRD/VGRD, and cfgrib silently drops
+        the conflicting wind variables from a combined open. But each open
+        re-scans every message header in the file (~1.6 s on a 40 MB 0.5°
+        file, and the single biggest cost in a prediction), so try the one
+        open first and detect the drop by u/v going missing: level-subset
+        downloads - what the in-app downloader writes - carry all four on the
+        same levels and read 2.2x faster this way."""
+        try:
+            ds = xr.open_dataset(
+                path, engine="cfgrib",
+                backend_kwargs={"indexpath": "", "filter_by_keys": {
+                    "typeOfLevel": "isobaricInhPa"}},
+            )
+        except Exception:
+            return None
+        try:
+            if "u" not in ds or "v" not in ds:
+                return None
+            lats = np.asarray(ds["latitude"].values, dtype=float)
+            lons = np.asarray(ds["longitude"].values, dtype=float)
+            levels = np.atleast_1d(ds["isobaricInhPa"].values).astype(float)
+            lat_idx, lon_idx, lons = cls._window(lats, lons, lat, lon, window_deg)
+            if lat_idx is not None:
+                lats = lats[lat_idx]
+            out: dict[str, VarGrid | None] = {}
+            for short in ("u", "v", "gh", "t"):
+                if short not in ds:
+                    out[short] = None
+                    continue
+                vals = _level_first(ds[short].values)
+                if lat_idx is not None:
+                    vals = vals[:, lat_idx][:, :, lon_idx]
+                out[short] = VarGrid(lats=lats, lons=lons, levels_hpa=levels,
+                                     vals=vals)
+            return out
+        except Exception:
+            log.exception("combined GRIB read failed for %s; reading per-variable",
+                          path)
+            return None
+        finally:
+            ds.close()
+
+    @classmethod
+    def _read_var(cls, xr, path: str, short: str, lat: float, lon: float,
+                  window_deg: float | None) -> VarGrid | None:  # pragma: no cover - needs GRIB
+        """Read one variable's isobaric (level, lat, lon) grids - the whole
+        grid, or windowed ``±window_deg`` around the flight - or None when the
+        file doesn't carry it (e.g. pre-TMP downloads)."""
         try:
             # indexpath="": don't read/write cfgrib's on-disk pickle index -
             # parallel backtest workers race on it (truncated index -> EOFError
@@ -801,9 +1212,8 @@ class HerbieGFSSource(GFSWindSource):
             lats = np.asarray(ds["latitude"].values, dtype=float)
             lons = np.asarray(ds["longitude"].values, dtype=float)
             vals = _level_first(ds[short].values)
-            win = window_indices(lats, lons, lat, lon, window_deg)
-            if win is not None:
-                lat_idx, lon_idx, lons = win
+            lat_idx, lon_idx, lons = cls._window(lats, lons, lat, lon, window_deg)
+            if lat_idx is not None:
                 lats = lats[lat_idx]
                 vals = vals[:, lat_idx][:, :, lon_idx]
             return VarGrid(
@@ -817,17 +1227,21 @@ class HerbieGFSSource(GFSWindSource):
 
 
 def prune_grib_cache(path: Path, keep_hours: float,
-                     now: datetime | None = None) -> int:
+                     now: datetime | None = None,
+                     product: str | None = None) -> int:
     """Delete cached GRIB files (and their ``.idx`` sidecars) whose *cycle* is
     older than ``keep_hours``. Returns the number of GRIB files removed.
-    No-op when ``keep_hours <= 0``."""
+    No-op when ``keep_hours <= 0``. ``product`` scopes the sweep to one GFS
+    product's files - mandatory discipline in a shared cache dir, where the
+    outlook's aggressive pruning must not eat the live 0p25 cycles (or a
+    backtest archive) that happen to live alongside."""
     if keep_hours <= 0:
         return 0
     if now is None:
         now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=keep_hours)
     n = 0
-    for info in scan_inventory(path):
+    for info in scan_inventory(path, product):
         if info.cycle >= cutoff:
             continue
         p = Path(info.path)
@@ -836,10 +1250,91 @@ def prune_grib_cache(path: Path, keep_hours: float,
                 victim.unlink(missing_ok=True)
             except OSError:
                 log.warning("could not prune %s", victim)
+        shutil.rmtree(cube_store_dir(p), ignore_errors=True)
+        try:
+            Path(str(p) + ".cube.lock").unlink(missing_ok=True)
+        except OSError:
+            pass
         n += 1
+    # Sidecars orphaned some other way (their GRIB pruned by the other
+    # product's sweep, or deleted by hand) are dead weight either way.
+    prune_cube_stores(path)
     if n:
         log.info("pruned %d GRIB file(s) older than %.0f h from %s",
                  n, keep_hours, path)
+    return n
+
+
+# ---- download staging -------------------------------------------------------
+#
+# Herbie streams GRIB byte ranges straight into its target file, and
+# scan_inventory would hand that growing file to a reader: observed live
+# 2026-07-23, where a mid-download open decoded a cube carrying only the first
+# few top-of-atmosphere levels (winds clamped to ~1-5 hPa for the whole
+# descent), and an open early enough to find no u/v at all marked the path
+# absent for good. Downloads therefore land in ``<dest>/.staging/`` and are
+# renamed into place only when complete - the staging dir lives under ``dest``
+# so the rename is same-filesystem, i.e. atomic: readers see either no file or
+# a whole one.
+
+_STAGING_DIR = ".staging"
+
+
+def staging_dir(dest: str | Path) -> Path:
+    """Where in-flight Herbie downloads for ``dest`` are written (skipped by
+    ``scan_inventory``) before ``promote_staged`` makes them visible."""
+    return Path(dest) / _STAGING_DIR
+
+
+def promote_staged(local: str | Path, dest: str | Path) -> Path:
+    """Move a finished download from ``dest``'s staging dir to its mirror
+    path under ``dest``, returning the final path."""
+    local = Path(local)
+    dest = Path(dest)
+    final = dest / local.relative_to(staging_dir(dest))
+    final.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(local, final)
+    return final
+
+
+def staged_target(H, search: str, dest: str | Path) -> Path | None:
+    """Where ``promote_staged`` will land a staging Herbie's subset for
+    ``search`` - so callers can skip forecast hours already promoted - or
+    None when the path can't be predicted (callers just re-download)."""
+    try:
+        local = Path(H.get_localFilePath(search))
+        return Path(dest) / local.relative_to(staging_dir(dest))
+    except Exception:
+        return None
+
+
+def prune_staging(dest: str | Path, keep_hours: float,
+                  now: datetime | None = None) -> int:
+    """Delete staging leftovers older than ``keep_hours`` - partial GRIBs from
+    a crashed download plus the .idx sidecars Herbie writes next to them - and
+    any date dirs emptied by that. By mtime, not cycle: a staged file is
+    garbage once its download promoted a fresh copy or moved on, while one
+    younger than the cutoff may be another product's (or process's) download
+    still in flight. Returns the number of files removed."""
+    stage = staging_dir(dest)
+    if keep_hours <= 0 or not stage.exists():
+        return 0
+    if now is None:
+        now = datetime.now(timezone.utc)
+    cutoff = now.timestamp() - keep_hours * 3600.0
+    n = 0
+    # deepest-first so files empty their dirs before the rmdir attempt
+    for p in sorted(stage.rglob("*"), reverse=True):
+        try:
+            if p.is_dir():
+                p.rmdir()               # only ever removes empty dirs
+            elif p.stat().st_mtime < cutoff:
+                p.unlink()
+                n += 1
+        except OSError:
+            continue
+    if n:
+        log.info("pruned %d stale staged download(s) from %s", n, stage)
     return n
 
 
@@ -849,22 +1344,47 @@ def download_gfs_cycle(
     fxx: list[int] | None = None,
     levels: str | None = None,
     run_date: datetime | None = None,
+    product: str = "pgrb2.0p25",
+    dest: str | Path | None = None,
+    keep_hours: float | None = None,
+    workers: int | None = None,
+    progress_cb=None,
 ) -> list:
-    """Download one GFS cycle's wind region into ``cfg.gfs.path`` via Herbie. Shared by the in-app timer thread and the standalone
+    """Download one GFS cycle's wind region into ``dest`` (default
+    ``cfg.gfs.path``) via Herbie. Shared by the in-app timer thread and the standalone
     ``scripts/gfs_download.py``. Returns the downloaded file paths (empty list if
     there's nothing to do or Herbie is unavailable - caller degrades gracefully).
+    Files stage under ``dest/.staging`` and are renamed into ``dest`` only when
+    complete, so concurrent readers never decode a partial GRIB (see
+    ``promote_staged``).
 
     ``run_date`` pins a specific (possibly historical) cycle instead of the
     latest - NOAA's AWS open-data archive keeps GFS back to 2021, so backtests
     can use the forecast that was actually available at flight time. Latest-mode
-    downloads prune cycles older than ``gfs.keep_hours`` afterwards; pinned
-    (historical) downloads never prune, so backtest archives are safe."""
+    downloads prune cycles older than ``keep_hours`` (default ``gfs.keep_hours``)
+    afterwards; pinned (historical) downloads never prune, so backtest archives
+    are safe.
+
+    ``product``/``dest`` let the outlook's coarser extended-horizon files (e.g.
+    ``pgrb2.0p50``) live alongside the live 0p25 cache: readers and the prune
+    below scope themselves to one product token, so sharing a directory is
+    safe. ``workers`` (default ``gfs.download_workers``) fetches that many
+    forecast hours concurrently - each is an independent ranged HTTP download
+    to its own file, and one hour at a time leaves most of the pipe idle.
+
+    ``progress_cb(done, total)`` is called on the calling thread after each
+    forecast hour finishes (success or failure), so an embedding UI can show
+    "x of y files"; a raising callback is logged, never fatal."""
     pinned = run_date is not None
     if box is None:
         log.warning("no capture ROI (no active subscribers); skipping GFS download")
         return []
     fxx = cfg.gfs.download_fxx if fxx is None else fxx
     levels = cfg.gfs.download_levels if levels is None else levels
+    if keep_hours is None:
+        keep_hours = cfg.gfs.keep_hours
+    workers = max(1, min(16, workers if workers is not None
+                         else cfg.gfs.download_workers))
     try:
         from herbie import Herbie
     except ImportError:
@@ -877,7 +1397,7 @@ def download_gfs_cycle(
     except ImportError:  # pragma: no cover - version-dependent
         from herbie import Herbie_latest as HerbieLatest
 
-    dest = Path(cfg.gfs.path)
+    dest = Path(dest if dest is not None else cfg.gfs.path)
     dest.mkdir(parents=True, exist_ok=True)
 
     # Herbie's first arg is a *date*, not the string "latest". Anchor the most
@@ -886,33 +1406,66 @@ def download_gfs_cycle(
     if run_date is None:
         try:  # pragma: no cover - needs network + herbie
             run_date = HerbieLatest(
-                model="gfs", product="pgrb2.0p25", fxx=0, save_dir=str(dest)
+                model="gfs", product=product, fxx=0, save_dir=str(dest),
+                priority=HERBIE_SOURCES,
             ).date
         except Exception:
             log.exception("failed to find latest GFS cycle; skipping GFS download")
             return []
     log.info("downloading GFS for bbox=%s cycle=%s fxx=%s", box, run_date, fxx)
 
-    out = []
-    for fh in fxx:  # pragma: no cover - needs network + herbie
+    def fetch(fh: int):  # pragma: no cover - needs network + herbie
         try:
-            H = Herbie(run_date, model="gfs", product="pgrb2.0p25", fxx=fh,
-                       save_dir=str(dest))
-            local = H.download(levels)
+            H = Herbie(run_date, model="gfs", product=product, fxx=fh,
+                       save_dir=str(staging_dir(dest)),
+                       priority=HERBIE_SOURCES)
+            if H.grib is None or H.idx is None:
+                # A cycle publishes sequentially over ~1-2 h: the outlook's
+                # tail hours (f165+) trail f000 by most of that, and a
+                # subset download needs the .idx sidecar anyway. Ordinary
+                # lag, not an error - the next pass picks them up.
+                log.info("GFS fxx=%dh not published yet; skipping until next pass", fh)
+                return None
+            final = staged_target(H, levels, dest)
+            if final is not None and final.exists():
+                return final          # this cycle hour is already promoted
+            # overwrite: a partial staged by a crashed run must not be trusted
+            local = promote_staged(H.download(levels, overwrite=True), dest)
             log.info("downloaded GFS fxx=%dh -> %s", fh, local)
-            out.append(local)
+            return local
         except Exception:
             log.exception("failed to download GFS fxx=%dh", fh)
+            return None
+
+    # Concurrent per-hour fetches: each Herbie object is independent and writes
+    # its own file, so this parallelizes cleanly (like the DEM tile workers).
+    # Progress ticks come from as_completed (completion order), not pool.map
+    # (submission order), so a slow first hour doesn't freeze the count.
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="gfs-dl") as pool:
+        futs = [pool.submit(fetch, fh) for fh in fxx]
+        for done, _ in enumerate(as_completed(futs), start=1):
+            if progress_cb is not None:
+                try:
+                    progress_cb(done, len(futs))
+                except Exception:  # noqa: BLE001 - a UI callback can't sink the pass
+                    log.exception("GFS download progress callback failed")
+        out = [p for f in futs if (p := f.result()) is not None]
     if out and not pinned:  # pragma: no cover - needs network + herbie
-        prune_grib_cache(dest, cfg.gfs.keep_hours)
+        prune_grib_cache(dest, keep_hours, product=product)
+        prune_staging(dest, keep_hours)
     return out
 
 
 def make_gfs_source(cfg: Config) -> GFSWindSource | None:
-    """Return a GFS source if enabled and the cache dir exists, else None."""
+    """Return a GFS source if enabled and the cache dir exists, else None.
+    Scoped to the live product (0p25) so the outlook's coarser files sharing
+    the same cache dir never blend into a live prediction's cycle."""
     if not cfg.gfs.enabled:
         return None
     if not Path(cfg.gfs.path).exists():
         log.warning("GFS enabled but path %s missing; GFS source disabled", cfg.gfs.path)
         return None
-    return HerbieGFSSource(cfg)
+    return HerbieGFSSource(cfg, product="pgrb2.0p25")

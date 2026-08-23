@@ -8,12 +8,17 @@ stream, predicts each sonde's landing location in real time, and pushes an
 subscriber's radius. Zero load on SondeHub's prediction API by design - it
 consumes only the telemetry stream and predicts itself.
 
+It also looks ahead: with `[outlook]` enabled it simulates the scheduled
+launches of nearby sites on GFS forecast winds, so the dashboard maps where
+the next few days' sondes are likely to land - and alerts you before one is
+even in the air.
+
 ```
 SondeHub MQTT ─► ingest ─► flight tracker ─► predictor ─► geofence + notifier ─► ntfy ─► friends
  (pysondehub)      │            │                │                  │
                    └────────────┴────────────────┴──────────────────┘
                                   SQLite (state, subscribers, dedup, predictions)
-        NOAA GFS (Herbie) ───────────────────────────────────► fallback wind source only
+        NOAA GFS (Herbie) ───────────────────────────────────► fallback winds + future-launch outlook
 ```
 
 The prediction engine - telemetry parsing through the Monte Carlo landing
@@ -40,7 +45,7 @@ tallyho run                     # dashboard at http://127.0.0.1:8080 (api extra)
 |-------|---------|-----------|
 | `ingest` | live SondeHub MQTT stream + archive download | `sondehub` |
 | `dem` | Copernicus GLO-30 terrain termination | `rasterio` |
-| `gfs` | GFS fallback wind source | `herbie-data`, `cfgrib`, `xarray` |
+| `gfs` | GFS fallback wind source + the outlook's forecasts | `herbie-data`, `cfgrib`, `xarray` |
 | `api` | `tallyho web` dashboard + onboarding UI | `fastapi`, `uvicorn` |
 
 ## Docker
@@ -64,7 +69,13 @@ proxy in front for anything wider.
 `data/config.toml` is seeded on first run with every setting commented out at
 its built-in default - uncomment a line to change it; every setting is
 documented in the file itself. Any value can also be set with a
-`TALLYHO_<SECTION>_<KEY>` env var, which beats the file.
+`TALLYHO_<SECTION>_<KEY>` env var, which beats the file. Settings are also
+editable in the web UI.
+
+The first-run wizard covers everything needed for live tracking. The
+future-launch outlook is the one feature left off by default - it pulls its
+own extended-horizon GFS files, so turn on `[outlook] enabled` once you know
+you want it.
 
 ntfy bearer tokens (private topics only) are saved in the web UI's **ntfy
 tokens** panel or with `tallyho token set NAME`; a watched location references

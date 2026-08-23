@@ -10,7 +10,9 @@ Two public, no-auth sources:
   SondeHub ever heard, one gzipped JSON file per serial
   (``serial/<serial>.json.gz``). It lags live flights by hours; for a sonde
   still in the air use :func:`fetch_live_telemetry` (the ES-backed
-  ``/sonde/<serial>`` endpoint) instead.
+  ``/sonde/<serial>`` endpoint) instead. Either source may hand back a gzipped
+  body (urllib never decompresses), so payloads are sniffed for the gzip magic
+  before parsing.
 
 :func:`download_corpus` joins the two into a local directory of flight files
 (``<serial>.json`` = ``{"recovery": {...}, "frames": [...]}``) that the
@@ -72,6 +74,17 @@ def fetch_recovered(
         return json.load(resp)
 
 
+def decode_json_body(data: bytes):
+    """Parse a JSON response body that may or may not be gzip-compressed.
+
+    SondeHub serves some payloads gzipped (the archive's ``.json.gz`` files
+    always, the live endpoint's S3 export since 2026-08) and urllib never
+    decompresses; the magic bytes are unambiguous where headers are not."""
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    return json.loads(data)
+
+
 def fetch_telemetry(serial: str, timeout: float = 60.0) -> list[dict] | None:  # pragma: no cover - network
     """Full frame history for one serial from the S3 archive, or None if the
     archive has no file for it (very recent flights land there with a delay)."""
@@ -83,7 +96,7 @@ def fetch_telemetry(serial: str, timeout: float = 60.0) -> list[dict] | None:  #
         if e.code in (403, 404):
             return None
         raise
-    return json.loads(gzip.decompress(data))
+    return decode_json_body(data)
 
 
 def fetch_live_telemetry(serial: str, timeout: float = 60.0) -> list[dict] | None:  # pragma: no cover - network
@@ -102,7 +115,7 @@ def fetch_live_telemetry(serial: str, timeout: float = 60.0) -> list[dict] | Non
         if e.code in (403, 404):
             return None
         raise
-    return json.loads(data)
+    return decode_json_body(data)
 
 
 @dataclass(slots=True)

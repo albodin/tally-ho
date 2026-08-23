@@ -301,6 +301,21 @@ class PredictConfig:
     # ignored entirely and predictions run on model (GFS) winds alone - the
     # baseline that tells you what the ascent correction actually buys.
     use_measured_winds: bool = True
+    # Prediction workers in the host app (0 = auto: half the CPU cores,
+    # capped at 4). One busy worker no longer queues every other flight behind
+    # it - idle workers take the next flight's request. Each flight's own
+    # requests stay serialized regardless of pool size.
+    workers: int = 0
+    # How the workers execute. "threads": one process, cheap, shares caches
+    # and hot-applied settings; parallel wherever numpy/GRIB work releases the
+    # GIL, but the pure-Python integration steps take turns. "processes":
+    # each worker is its own interpreter - fully parallel on N cores - at the
+    # cost of settings frozen at start and spawn overhead. With the mmap
+    # stores on (gfs.cube_store / dem.tile_store) the processes share one
+    # physical copy of the cubes and tiles, and their cache budgets are
+    # pre-split so the pool total stays within the configured MBs. Switch
+    # when prediction load visibly outruns threads.
+    pool: str = "threads"
 
 
 @dataclass(slots=True)
@@ -322,6 +337,22 @@ class DEMConfig:
     # Parallel tile fetches per pass (clamped 1..16).
     download_workers: int = 4
     download_url: str = "https://copernicus-dem-30m.s3.amazonaws.com/{name}/{name}.tif"
+    # Terrain is read as whole tiles held in RAM and sampled with numpy. A
+    # rasterio windowed read costs ~180 us *per point*; the same bilinear
+    # against a resident tile is ~0.5 us, and one tile read (~80 ms, 52 MB for
+    # a GLO-30 1°x1° tile) pays for itself after ~7 ensemble steps - an
+    # ensemble asks for ~100k elevations per prediction. This bounds the
+    # resident set, evicted least-recently-used. 0 disables it, restoring
+    # per-point reads for hosts with no memory to spare.
+    tile_cache_mb: float = 2048.0
+    # Keep each decoded tile as a raw ``<tile>.tif.dem/`` sidecar next to the
+    # GeoTIFF and serve it memory-mapped: every process shares one physical
+    # copy (a worker pool no longer multiplies tiles by its size), the pages
+    # are reclaimable page cache instead of anonymous RAM, and mapped tiles
+    # cost nothing against tile_cache_mb. Costs ~52 MB disk per GLO-30 tile;
+    # degrades to plain RAM tiles on a read-only DEM mount. See
+    # :mod:`windfall.mmstore`.
+    tile_store: bool = True
 
 
 @dataclass(slots=True)
@@ -331,6 +362,10 @@ class GFSConfig:
     download_cadence_hours: float = 6.0
     download_in_process: bool = True      # run the downloader as an in-app timer
                                           # thread (no separate container)
+    # Concurrent forecast-hour fetches per cycle (clamped 1..16, like the DEM
+    # tile workers): each hour is an independent ranged download to its own
+    # file, and one at a time leaves most of the pipe idle.
+    download_workers: int = 4
     # Hourly forecast steps so any prediction time has a tight bracketing pair
     # (the wind field interpolates between the two nearest valid hours).
     download_fxx: list = field(default_factory=lambda: list(range(13)))
@@ -346,7 +381,39 @@ class GFSConfig:
     # files are level-subset but spatially GLOBAL (GRIB byte ranges are
     # per-message), and a full 0.25° cube is ~1 GB as float arrays - the
     # window is a few MB. 5° ≈ 550 km, far beyond any drift.
+    # Ignored while global_cubes is on.
     window_deg: float = 5.0
+    # Cache one decoded cube per FILE (the whole grid) instead of one per file
+    # and ~1° flight bucket. Reading costs the same either way - cfgrib scans
+    # every message header in the file whatever window comes out - so windowed
+    # cubes buy memory at the price of a full re-scan for every site more than
+    # ~1° from the last one. Across many sites that multiplies the dominant
+    # cost: one real outlook sweep (61 sites, 868 launches) touched 2,367
+    # (file, bucket) keys over 57 files - 41x the necessary decoding, ~63 min
+    # of CPU instead of ~1.5. Set false only where cube_cache_mb has to stay
+    # under a few hundred MB.
+    global_cubes: bool = True
+    # Memory budget for decoded in-RAM cubes, evicted least-recently-used once
+    # the resident set exceeds it (on top of the lease TTL). This is the knob
+    # that decides how much GRIB re-decoding a wide sweep pays: launches are
+    # simulated in launch order, so even a few files resident covers the
+    # working set. Size it to hold at least one bracketing PAIR: at current
+    # level counts a 0.25° global cube is ~1.1 GB as float64 (~275 MB at
+    # 0.5°); memory-mapped cube-store cubes cost nothing against it. The
+    # actively-sampled pair is never evicted even over budget (trimming it
+    # would just re-decode per prediction), so an undersized budget degrades
+    # to a soft bound rather than thrash.
+    cube_cache_mb: float = 3072.0
+    # Keep each decoded global cube as a raw float32 ``<file>.cube/`` sidecar
+    # next to the GRIB and serve it memory-mapped. One decode per file
+    # machine-wide (concurrent misses queue on a file lock, across processes
+    # too), every process shares one physical copy, the pages are reclaimable
+    # page cache rather than anonymous RAM - and mapped cubes cost nothing
+    # against cube_cache_mb. float32 is beyond GRIB's own packed precision, so
+    # only sub-mm/sub-mm/s noise vs the float64 in-RAM path. Sidecars are
+    # pruned with their GRIB. Ignored while global_cubes is off (windowed
+    # cubes are keyed per flight area - small, and not shareable by name).
+    cube_store: bool = True
     # After a live (latest-cycle) download, delete cached cycles older than
     # this (~1.6 GB/cycle, ~6 GB/day unpruned). 0 disables - the default, so
     # a bare CLI run can never eat a manually curated backtest archive;
@@ -396,6 +463,26 @@ class Config:
     dem: DEMConfig = field(default_factory=DEMConfig)
     gfs: GFSConfig = field(default_factory=GFSConfig)
     hrrr: HRRRConfig = field(default_factory=HRRRConfig)
+
+
+def split_worker_budgets(cfg: Any, workers: int) -> Any:
+    """A deep copy of ``cfg`` for process-pool workers, with the cache budgets
+    divided by ``workers`` so the pool *as a whole* stays within the configured
+    ``gfs.cube_cache_mb`` / ``dem.tile_cache_mb`` instead of multiplying them
+    by its size - the per-process copies were exactly how a modest config OOMed
+    a many-core host. Floors keep each worker able to hold at least one cube /
+    one tile (never raised above the configured value). With the mmap stores
+    on, workers share cubes/tiles physically and these budgets barely fill;
+    this is the backstop for stores disabled or an unwritable cache dir."""
+    import copy
+
+    out = copy.deepcopy(cfg)
+    n = max(1, workers)
+    out.gfs.cube_cache_mb = min(cfg.gfs.cube_cache_mb,
+                                max(256.0, cfg.gfs.cube_cache_mb / n))
+    out.dem.tile_cache_mb = min(cfg.dem.tile_cache_mb,
+                                max(64.0, cfg.dem.tile_cache_mb / n))
+    return out
 
 
 def _apply(obj: Any, data: dict) -> None:

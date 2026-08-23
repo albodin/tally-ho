@@ -758,3 +758,46 @@ def test_expired_ascent_reopens_and_bursts_on_return():
     assert TrackerEvent.NEW_FLIGHT not in events
     assert TrackerEvent.BURST in events
     assert fl.state == FlightState.DESCENT
+
+
+def test_snapshot_is_independent_of_live_mutation(flight):
+    # Flight.snapshot() backs cross-thread prediction offload: the tracker
+    # keeps mutating the live flight (bins in place, samples appended) while
+    # the snapshot is read elsewhere - the snapshot must not see any of it.
+    cfg = Config()
+    tracker = FlightTracker(cfg)
+    frames = [parse_frame(m) for m in flight.frames]
+    # stop mid-descent so both profile and descent samples are live
+    mid = next(i for i, fr in enumerate(frames)
+               if tracker.update(fr)[0].state == FlightState.DESCENT) + 50
+    fl = tracker.get(frames[0].serial)
+    snap = fl.snapshot()
+
+    bins_before = {i: (b.u, b.v, b.n) for i, b in snap.profile._bins.items()}
+    n_samples = len(snap.descent_samples)
+    lat_before = snap.last_lat
+    for fr in frames[mid:mid + 200]:      # live flight moves on
+        tracker.update(fr)
+
+    assert fl.last_lat != lat_before                  # live flight moved...
+    assert snap.last_lat == lat_before                # ...snapshot didn't
+    assert len(snap.descent_samples) == n_samples
+    assert {i: (b.u, b.v, b.n) for i, b in snap.profile._bins.items()} == bins_before
+    # profile is a distinct object graph, not shared bins
+    assert snap.profile is not fl.profile
+    shared = set(snap.profile._bins) & set(fl.profile._bins)
+    assert all(snap.profile._bins[i] is not fl.profile._bins[i] for i in shared)
+
+
+def test_active_serials_tracks_lifecycle(flight):
+    cfg = Config()
+    tracker = FlightTracker(cfg)
+    assert tracker.active_serials() == frozenset()
+    frames = [parse_frame(m) for m in flight.frames]
+    fl, _, _ = run_flight(tracker, frames)
+    # LANDED husk still listed: late ground pings must keep reaching it
+    assert fl.serial in tracker.active_serials()
+    # ...until the long-silence sweep evicts it from memory
+    tracker.check_timeouts(
+        fl.last_seen + timedelta(seconds=cfg.tracker.stale_flight_seconds + 1))
+    assert fl.serial not in tracker.active_serials()

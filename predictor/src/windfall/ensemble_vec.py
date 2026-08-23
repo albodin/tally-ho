@@ -29,7 +29,7 @@ dispatch, not flops, is the cost, and complex halves the calls.
 from __future__ import annotations
 
 import math
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import numpy as np
 
@@ -177,13 +177,21 @@ class _MemberWind:
 
 def _ground_at(ground_fn, phi_a, lam_a, mask, n):
     """Ground elevation at the masked members' positions (zeros elsewhere).
-    tolist() + zip: plain floats into ground_fn without a numpy-scalar
-    __float__ per member - this loop runs every low step."""
+
+    Ground models that offer ``batch`` (the DEM ones) sample all members in one
+    vectorised read of a resident tile - the per-point rasterio path this
+    replaced was ~180 us a member and dominated a whole prediction. Anything
+    else keeps the scalar loop; tolist() + zip feeds it plain floats, without a
+    numpy-scalar __float__ per member."""
     g = np.zeros(n)
     idx = np.nonzero(mask)[0]
     lat_l = np.degrees(phi_a[idx]).tolist()
     lon_l = ((np.degrees(lam_a[idx]) + 180.0) % 360.0 - 180.0).tolist()
-    g[idx] = [ground_fn(la, lo) for la, lo in zip(lat_l, lon_l)]
+    batch = getattr(ground_fn, "batch", None)
+    if batch is not None:
+        g[idx] = batch(lat_l, lon_l)
+    else:
+        g[idx] = [ground_fn(la, lo) for la, lo in zip(lat_l, lon_l)]
     return g
 
 
@@ -341,7 +349,40 @@ def ensemble_preburst_vec(
     measured_range: tuple[float, float] | None = None,
     stats=None,
 ) -> EnsembleLanding | None:
-    """Vectorised twin of :func:`windfall.ensemble.ensemble_preburst`.
+    """Vectorised twin of :func:`windfall.ensemble.ensemble_preburst`."""
+    landings, n_req = preburst_landings_vec(
+        lat=lat, lon=lon, alt=alt, t0=t0, burst_alt=burst_alt,
+        ascent_rate=ascent_rate, default_b=default_b, profile=profile,
+        ground_fn=ground_fn, cfg=cfg, wind_fn=wind_fn, rng=rng, n=n,
+        measured_range=measured_range, stats=stats)
+    if n_req < 1:
+        return None
+    return _summarise(landings, n_req, cfg.ensemble.quantile)
+
+
+def preburst_landings_vec(
+    *,
+    lat: float,
+    lon: float,
+    alt: float,
+    t0,
+    burst_alt: float,
+    ascent_rate: float,
+    default_b: float,
+    profile: FlightProfile,
+    ground_fn,
+    cfg: Config,
+    wind_fn: WindFn | None = None,
+    rng,
+    n: int | None = None,
+    measured_range: tuple[float, float] | None = None,
+    stats=None,
+) -> tuple[list[tuple[float, float, datetime]], int]:
+    """Raw member landing points ``[(lat, lon, eta), ...]`` of the pre-burst
+    ensemble, with the requested member count as denominator (members that
+    fail to land are absent from the list). The outlook consumes the cloud
+    directly to score "fraction of members inside a circle";
+    :func:`ensemble_preburst_vec` collapses it to mean + quantile radius.
 
     One lockstep loop covers both legs: each member climbs at its own perturbed
     rate to its own perturbed burst altitude, flips to the perturbed-B descent
@@ -356,7 +397,7 @@ def ensemble_preburst_vec(
     """
     n = n if n is not None else cfg.ensemble.n_members_preburst
     if n < 1:
-        return None
+        return [], n
     ec = cfg.ensemble
     dt = ec.dt_seconds
     max_steps = cfg.integrator.max_iterations
@@ -477,4 +518,4 @@ def ensemble_preburst_vec(
 
     landings = [(float(llat[i]), float(llon[i]), t0 + timedelta(seconds=float(lsec[i])))
                 for i in range(n) if landed[i]]
-    return _summarise(landings, n, ec.quantile)
+    return landings, n

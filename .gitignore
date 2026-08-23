@@ -28,3 +28,4 @@ secrets.env
 # local dev artifacts
 benchmarks/
 docs/
+.claude/

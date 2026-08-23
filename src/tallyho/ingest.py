@@ -1,7 +1,10 @@
 """Telemetry ingest.
 
-Two layers:
+Layers:
 
+* :func:`raw_in_scope` + :class:`DropOldestQueue` - the MQTT-thread edge: a
+  cheap geographic gate that sheds the global firehose before it costs a parse,
+  and a bounded hand-off queue whose overflow keeps the *newest* frames.
 * :class:`TelemetryProcessor` - pure pipeline (raw dict → parse → reorder/de-dup
   → callback). Fully testable offline by feeding it mocked frames.
 * :class:`SondeHubStream` - thin live driver around ``pysondehub`` (lazy import).
@@ -12,6 +15,7 @@ Two layers:
 from __future__ import annotations
 
 import logging
+import queue
 import random
 import time
 from typing import Callable
@@ -19,11 +23,96 @@ from typing import Callable
 from .config import IngestConfig
 from .dedup import ReorderBuffer
 from .models import Frame
+from windfall.geo import BBox, normalize_lon
 from windfall.telemetry import try_parse_frame
 
 log = logging.getLogger(__name__)
 
 FramesCallback = Callable[[list[Frame]], None]
+
+
+def raw_in_scope(msg: object, box: BBox | None,
+                 tracked_serials: frozenset[str]) -> bool:
+    """MQTT-thread gate: decide from the RAW dict whether a frame can matter,
+    before it costs a queue slot and a full parse. The firehose is global;
+    ~98% of it drops here for the price of a float() + bbox check (~40x
+    cheaper than the parse it avoids).
+
+    Tracked serials always pass - a flight already ours may drift out of the
+    capture box, and LANDED husks still need late ground pings for
+    landing refinement and serial-reuse detection. Otherwise the raw lat/lon
+    must land inside the box. Unparseable coordinates pass: the real parser is
+    the authority on malformed frames, this gate only skims off the clearly
+    out-of-scope. No box (no active subscribers) admits only tracked serials,
+    mirroring :func:`tallyho.geofence.in_capture_roi`."""
+    if not isinstance(msg, dict):
+        return False
+    serial = msg.get("serial")
+    if isinstance(serial, str) and serial.strip() in tracked_serials:
+        return True
+    if box is None:
+        return False
+    try:
+        lat = float(msg["lat"])   # type: ignore[arg-type]
+        lon = float(msg["lon"])   # type: ignore[arg-type]
+    except (KeyError, TypeError, ValueError):
+        return True
+    return box.contains(lat, normalize_lon(lon))
+
+
+class DropOldestQueue:
+    """Bounded MQTT→consumer hand-off queue that evicts the OLDEST entry when
+    full, so overload degrades to gaps in *history* - which the silence-recovery
+    backfill re-fetches from SondeHub - instead of a stale *present*: a plain
+    ``put_nowait`` drop discards the freshest positions while the consumer
+    chews minutes-old ones, which is exactly backwards for the live map.
+
+    Single producer (the MQTT callback thread) + single consumer. Drops are
+    counted and logged at most once per ``warn_every_seconds``."""
+
+    def __init__(self, maxsize: int, warn_every_seconds: float = 10.0,
+                 clock=time.monotonic):
+        self._q: queue.Queue = queue.Queue(maxsize=maxsize)
+        self._warn_every = warn_every_seconds
+        self._clock = clock
+        self._last_warn: float | None = None
+        self._window_drops = 0
+        self.dropped_total = 0
+
+    def put(self, msg: dict) -> None:
+        """Enqueue, displacing the oldest entry if full (producer thread)."""
+        while True:
+            try:
+                self._q.put_nowait(msg)
+                return
+            except queue.Full:
+                pass
+            try:
+                self._q.get_nowait()
+            except queue.Empty:      # consumer drained it meanwhile; just retry
+                continue
+            self._note_drop()
+
+    def _note_drop(self) -> None:
+        self.dropped_total += 1
+        self._window_drops += 1
+        now = self._clock()
+        if self._last_warn is not None and now - self._last_warn < self._warn_every:
+            return
+        log.warning("ingest queue full; displaced %d oldest frame(s) in the "
+                    "last %.0fs - consumer falling behind (newest frames kept)",
+                    self._window_drops, self._warn_every)
+        self._window_drops = 0
+        self._last_warn = now
+
+    def get(self, timeout: float | None = None) -> dict:
+        return self._q.get(timeout=timeout)
+
+    def get_nowait(self) -> dict:
+        return self._q.get_nowait()
+
+    def qsize(self) -> int:
+        return self._q.qsize()
 
 
 def backoff_delay(
@@ -73,13 +162,21 @@ class TelemetryProcessor:
         if released:
             self.on_frames(released)
 
+    def evict_idle(self, idle_seconds: float) -> None:
+        """Flush + forget serials whose frames stopped arriving (see
+        :meth:`ReorderBuffer.evict_idle`); their held tail frames are processed,
+        not lost. Call periodically to keep long runs memory-bounded."""
+        released = self.buffer.evict_idle(idle_seconds)
+        if released:
+            self.on_frames(released)
+
 
 class SondeHubStream:
     """Live MQTT driver around pysondehub with self-managed reconnect.
 
     Connection management only: each raw message is handed to ``on_raw`` (which
-    the app enqueues), so all parsing/tracking/prediction runs on a single
-    consumer thread - keeping rasterio DEM lookups thread-safe."""
+    the app enqueues), so all parsing/tracking runs on a single consumer
+    thread (predictions compute on the app's PredictWorker thread)."""
 
     def __init__(self, on_raw: Callable[[dict], None], cfg: IngestConfig):
         self.on_raw = on_raw

@@ -73,6 +73,50 @@ class NotifyConfig:
 
 
 @dataclass(slots=True)
+class OutlookConfig:
+    # Hypothetical future launches: simulate the scheduled launches of nearby
+    # sites over the next horizon_days on GFS forecast winds, list/map the
+    # predicted landings, and alert when one becomes likely to land inside a
+    # watched circle. Needs its own extended-horizon GFS download (a separate
+    # cache dir - the inventory scan treats one dir as one product).
+    enabled: bool = False
+    horizon_days: int = 3                 # how far ahead to simulate
+    site_margin_km: float = 150.0         # sites within radius + this of a location
+    launch_offset_minutes: float = -45.0  # release before the listed synoptic hour
+    refresh_hours: float = 6.0            # recompute at least this often
+    notify_lead_hours: float = 48.0       # alert only inside this window
+    notify_probability: float = 0.15      # alert when this member fraction lands inside
+    wind_sigma_scale: float = 1.0         # widen ensemble wind spread for long leads
+    # Parallel launch simulations per refresh (0 = auto: half the cores capped
+    # at 4, like predict.workers). The pool threads renice themselves, so more
+    # workers shortens the "predicting launches x/y" pass without crowding out
+    # ingest or a live descent prediction.
+    workers: int = 0
+    # "threads" or "processes". A sweep is hundreds of independent ensembles of
+    # small-array numpy - work that never releases the GIL for long, so a
+    # 12-thread pool measured ~1.2 cores of 32. "processes" gives each worker
+    # its own interpreter and genuinely uses the cores, at the cost of a spawn
+    # per refresh. With the mmap stores on (gfs.cube_store / dem.tile_store)
+    # the workers share one physical copy of the cubes and tiles they touch;
+    # gfs.cube_cache_mb and dem.tile_cache_mb are split across the pool as the
+    # backstop. Worth it for a wide horizon on a many-core host; threads are
+    # fine for a few sites.
+    pool: str = "threads"
+    # Planned-launch cap per refresh, chronologically first kept (0 = no cap).
+    # The site filter already bounds the list (sites near watched circles x
+    # schedule x horizon); set this only if a dense region's refresh occupies
+    # the worker pool longer than you like.
+    max_launches: int = 0
+    gfs_product: str = "pgrb2.0p50"       # coarser grid for extended hours
+    # Where the extended-horizon files go. Empty = share [gfs] path (the
+    # default: reuses the existing volume/mount - readers and pruning are
+    # product-scoped, so the coarser files never mix into live cycles).
+    gfs_path: str = ""
+    gfs_step_hours: int = 3               # forecast-hour step of the download
+    gfs_keep_hours: float = 18.0          # prune outlook cycles older than this
+
+
+@dataclass(slots=True)
 class ColorsConfig:
     # Dashboard map colors + opacities. Served by /api/config and injected as
     # CSS variables when the dashboard page loads (dashboard.js), so an edit
@@ -92,6 +136,10 @@ class ColorsConfig:
     watch: str = "#7bd88f"               # active watched-location ring
     watch_opacity: float = 0.95          # ring stroke (active; inactive is fixed)
     watch_fill_opacity: float = 0.15     # ring fill (active)
+    outlook: str = "#e07be0"             # future-outlook marker + uncertainty circle
+    outlook_fill_opacity: float = 0.06   # outlook uncertainty-circle fill
+    outlook_path: str = "#e07be0"        # outlook predicted-path line
+    outlook_path_opacity: float = 0.5
 
 
 @dataclass(slots=True)
@@ -121,6 +169,7 @@ class Config(engine_config.Config):
     ingest: IngestConfig = field(default_factory=IngestConfig)
     roi: ROIConfig = field(default_factory=ROIConfig)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
+    outlook: OutlookConfig = field(default_factory=OutlookConfig)
     web: WebConfig = field(default_factory=WebConfig)
     colors: ColorsConfig = field(default_factory=ColorsConfig)
 

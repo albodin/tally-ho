@@ -277,3 +277,26 @@ def test_vectorised_preburst_zero_noise_collapses_to_deterministic():
     assert haversine_km(ens.lat, ens.lon, det.lat, det.lon) < 0.05
     assert ens.radius_km < 0.05
     assert abs((ens.eta - det.eta).total_seconds()) < 5.0
+
+
+def test_preburst_landings_vec_is_the_summarised_ensemble():
+    """ensemble_preburst_vec is a thin _summarise over preburst_landings_vec
+    (the outlook consumes the raw cloud); same seed -> bit-identical."""
+    from windfall.ensemble import _summarise
+    from windfall.ensemble_vec import ensemble_preburst_vec, preburst_landings_vec
+
+    p = FlightProfile()
+    for a in range(0, 11000, 250):
+        p.add_sample(a, 12.0, 3.0)
+    cfg = _cfg(40)
+    kw = dict(lat=45.0, lon=7.0, alt=2000.0, t0=T0, burst_alt=9000.0,
+              ascent_rate=5.0, default_b=5.5, profile=p, ground_fn=_flat(),
+              cfg=cfg, measured_range=p.alt_range())
+    wrapped = ensemble_preburst_vec(rng=random.Random(7), **kw)
+    landings, n = preburst_landings_vec(rng=random.Random(7), **kw)
+    assert n == 40
+    assert _summarise(landings, n, cfg.ensemble.quantile) == wrapped
+    # requesting nothing yields an empty cloud, and the wrapper yields None
+    landings0, n0 = preburst_landings_vec(rng=random.Random(7), **{**kw, "n": 0})
+    assert (landings0, n0) == ([], 0)
+    assert ensemble_preburst_vec(rng=random.Random(7), **{**kw, "n": 0}) is None

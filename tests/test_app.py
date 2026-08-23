@@ -1,6 +1,6 @@
 """End-to-end app pipeline tests - ingest→...→ntfy, offline."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -511,3 +511,285 @@ def test_landing_truth_requires_real_fall(store):
                   max_alt=34000.0)
     app._record_landing(real, now=datetime.now(timezone.utc), detected_by="telemetry")
     assert store.get_landing("REAL1", real.launch_day) is not None
+
+
+# ---- prediction offload (PredictWorker) ------------------------------------
+
+def _feed_until_descent(app, frames):
+    """Feed frames until the tracker reports DESCENT; return the flight."""
+    for fr in frames:
+        app.process_frame(fr)
+        fl = app.tracker.get(fr.serial)
+        if fl is not None and fl.state == FlightState.DESCENT:
+            return fl
+    raise AssertionError("flight never entered DESCENT")
+
+
+def test_predict_worker_queued_coalesces_and_prioritizes(store):
+    # In queued (live) mode requests coalesce per flight+kind, and descent
+    # requests compute before pre-burst ones - they gate alerts, the sweep is
+    # informational.
+    f = simulate_flight(serial="WRKD", burst_alt=24000)
+    app, _ = _app_with_sub(store, f.land_lat, f.land_lon, radius=40.0,
+                           gfs_source=_static_gfs())
+    asc = simulate_flight(serial="WRKA", burst_alt=30000)
+    app.on_frames([parse_frame(m) for m in asc.frames][:200])   # stays ASCENT
+    fl = _feed_until_descent(app, [parse_frame(m) for m in f.frames])
+    app._predict.drain()               # discard the synchronous-mode results
+
+    app._predict._running = True       # queued mode, without the real thread
+    assert app.predict_active() == 0   # requests queued, nothing computed yet
+    app._predict.request(fl, "descent")
+    app._predict.request(fl, "descent")   # coalesces with the one above
+    assert app._predict.run_pending() == 2   # 1 descent + 1 pre-burst
+    results = app._predict.drain()
+    assert [(r[0], r[2]) for r in results] == [
+        ("WRKD", "descent"), ("WRKA", "preburst")]
+
+
+def test_predict_worker_queued_pipeline_matches_sync(store):
+    # Drive a whole flight with the worker in queued mode, draining the way
+    # the live loop does: same persisted predictions + alerts as inline.
+    f = simulate_flight(serial="WRKQ", burst_alt=24000)
+    app, sink = _app_with_sub(store, f.land_lat, f.land_lon, radius=40.0)
+    app._predict._running = True
+    frames = [parse_frame(m) for m in f.frames]
+    for i, fr in enumerate(frames):
+        app.process_frame(fr)
+        if i % 50 == 0:
+            app._predict.run_pending()
+            app.apply_predictions()
+    app._predict.run_pending()
+    app.apply_predictions()
+
+    assert store.latest_prediction("WRKQ", frames[-1].dt.date()) is not None
+    titles = [m.title for m in sink.sent]
+    assert any("inbound" in t.lower() for t in titles), titles
+    assert any("LANDED" in t for t in titles), titles
+
+
+def test_predict_worker_stale_result_for_landed_flight_dropped(store):
+    # The flight lands while its prediction request sits in the queue: the
+    # late result must be discarded - no prediction row newer than the
+    # landing, no inbound alert off a stale snapshot.
+    f = simulate_flight(serial="WRKS", burst_alt=24000)
+    app, sink = _app_with_sub(store, f.land_lat, f.land_lon, radius=40.0)
+    app._predict._running = True
+    frames = [parse_frame(m) for m in f.frames]
+    app.on_frames(frames)              # requests queue up; the flight lands
+    app._predict.run_pending()
+    assert app.apply_predictions() == 0
+    assert store.predictions_for("WRKS", frames[-1].dt.date()) == []
+    assert not any("inbound" in m.title.lower() for m in sink.sent)
+    assert any("LANDED" in m.title for m in sink.sent)   # landing unaffected
+
+
+def test_predict_worker_thread_computes_and_stops(store):
+    # The real worker thread: a burst-transition request computes off-thread
+    # and lands in the store via the consumer-side drain.
+    import time as _time
+
+    f = simulate_flight(serial="WRKT", burst_alt=24000)
+    app, _ = _app_with_sub(store, f.land_lat, f.land_lon, radius=40.0)
+    frames = [parse_frame(m) for m in f.frames]
+    try:
+        assert app._predict.start() is True
+        assert app._predict.start() is False   # already running
+        fl = _feed_until_descent(app, frames)
+        deadline = _time.monotonic() + 10.0
+        while _time.monotonic() < deadline:
+            app.apply_predictions()
+            if store.latest_prediction("WRKT", fl.launch_day) is not None:
+                break
+            _time.sleep(0.01)
+        assert store.latest_prediction("WRKT", fl.launch_day) is not None
+    finally:
+        app._predict.stop()
+        for t in app._predict._threads:
+            t.join(timeout=5.0)
+        assert not any(t.is_alive() for t in app._predict._threads)
+
+
+class _FakeFlight:
+    """The minimal surface PredictWorker touches on a flight."""
+
+    def __init__(self, serial):
+        self.serial = serial
+        self.launch_day = date(2026, 7, 18)
+
+    def snapshot(self):
+        return self
+
+
+def test_predict_worker_pool_parallel_across_flights():
+    # Two workers, two flights: both predictions run simultaneously - the pool
+    # spreads different flights across threads instead of queuing them behind
+    # one busy worker. The barrier only opens when both are inside predict_fn.
+    import threading as _threading
+    import time as _time
+
+    from tallyho.predict_worker import PredictWorker
+
+    both_inside = _threading.Barrier(2, timeout=5.0)
+
+    def fn(snap, now=None):
+        both_inside.wait()
+        return ("pred", snap.serial)
+
+    w = PredictWorker(fn)
+    try:
+        assert w.start(2) is True
+        w.request(_FakeFlight("PAR1"), "descent")
+        w.request(_FakeFlight("PAR2"), "descent")
+        got = []
+        deadline = _time.monotonic() + 5.0
+        while _time.monotonic() < deadline and len(got) < 2:
+            got += w.drain()
+            _time.sleep(0.01)
+        assert {r[0] for r in got} == {"PAR1", "PAR2"}
+    finally:
+        w.stop()
+
+
+def test_flight_snapshot_pickles_for_process_mode(store):
+    # Process mode ships snapshots between interpreters: everything on a
+    # late-flight snapshot must survive pickling once the gfs_fill closure is
+    # stripped (PredictWorker._compute strips it before submitting).
+    import pickle
+
+    f = simulate_flight(serial="PCKL", burst_alt=24000)
+    app, _ = _app_with_sub(store, f.land_lat, f.land_lon, radius=40.0,
+                           gfs_source=_static_gfs())
+    fl = _feed_until_descent(app, [parse_frame(m) for m in f.frames])
+    snap = fl.snapshot()
+    snap.profile.gfs_fill = None
+    clone = pickle.loads(pickle.dumps(snap))
+    assert clone.serial == fl.serial and clone.state == fl.state
+    assert not clone.profile.is_empty()
+    assert len(clone.descent_samples) == len(fl.descent_samples)
+
+
+def test_predict_worker_process_pool_computes(store, tmp_path):
+    # predict.pool = "processes", end to end: the snapshot pickles over to a
+    # spawned worker, a full Predictor is built there from the pickled Config
+    # (own store/DEM/wind wiring), and the Prediction pickles back.
+    import time as _time
+
+    from tallyho.predict_worker import PredictWorker
+
+    f = simulate_flight(serial="PRCP", burst_alt=24000)
+    app, _ = _app_with_sub(store, f.land_lat, f.land_lon, radius=40.0)
+    fl = _feed_until_descent(app, [parse_frame(m) for m in f.frames])
+
+    cfg = fast_ensemble_cfg()
+    cfg.db_path = str(tmp_path / "proc.db")   # the worker opens its own store
+    cfg.dem.enabled = False                   # no disk scans in the worker
+    cfg.gfs.enabled = False
+    cfg.hrrr.enabled = False
+
+    w = PredictWorker(lambda snap, now=None: None)   # fn unused in process mode
+    got = []
+    try:
+        assert w.start(2, proc_cfg=cfg) is True
+        w.request(fl, "descent")
+        deadline = _time.monotonic() + 60.0
+        while _time.monotonic() < deadline and not got:
+            got = w.drain()
+            _time.sleep(0.05)
+    finally:
+        w.stop()
+    assert got, "process-pool prediction never completed"
+    serial, _day, kind, pred = got[0]
+    assert (serial, kind) == ("PRCP", "descent")
+    assert pred.land_lat is not None and pred.land_eta is not None
+
+
+def test_predict_worker_pool_serializes_same_flight():
+    # One flight's requests never compute concurrently even across a pool
+    # (results must apply in request order, and the predictor's per-flight
+    # ensemble cache assumes it), and a request deferred behind its computing
+    # flight is picked up when the worker finishes - not dropped.
+    import threading as _threading
+    import time as _time
+
+    from tallyho.predict_worker import PredictWorker
+
+    release = _threading.Event()
+    lock = _threading.Lock()
+    state = {"active": 0, "max_active": 0}
+
+    def fn(snap, now=None):
+        with lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        release.wait(5.0)
+        with lock:
+            state["active"] -= 1
+        return ("pred", snap.serial)
+
+    w = PredictWorker(fn)
+    try:
+        assert w.start(2) is True
+        w.request(_FakeFlight("SER1"), "descent")
+        deadline = _time.monotonic() + 5.0
+        while _time.monotonic() < deadline and state["active"] == 0:
+            _time.sleep(0.01)
+        assert state["active"] == 1        # first request is computing
+        w.request(_FakeFlight("SER1"), "preburst")
+        _time.sleep(0.2)                   # window for a second worker to (wrongly) claim it
+        assert state["max_active"] == 1
+        release.set()
+        got = []
+        deadline = _time.monotonic() + 5.0
+        while _time.monotonic() < deadline and len(got) < 2:
+            got += w.drain()
+            _time.sleep(0.01)
+        assert [(r[0], r[2]) for r in got] == [
+            ("SER1", "descent"), ("SER1", "preburst")]
+        assert state["max_active"] == 1
+    finally:
+        release.set()
+        w.stop()
+
+
+def test_drain_burst_coalesces_writes(store):
+    from tallyho.ingest import DropOldestQueue, TelemetryProcessor
+
+    f = simulate_flight(serial="BURST1", burst_alt=28000)
+    app, _ = _app_with_sub(store, f.land_lat, f.land_lon)
+    pings = []
+    store.on_change = pings.append
+    q = DropOldestQueue(maxsize=10_000)
+    for m in f.frames[:200]:
+        q.put(m)
+    proc = TelemetryProcessor(app.cfg.ingest, on_frames=app.on_frames)
+
+    assert app._drain_burst(proc, q, timeout=0.01) == 200
+    # frames landed in the tracker and were committed at coalesce exit...
+    day = parse_frame(f.frames[0]).dt.date()
+    assert app.tracker.get("BURST1") is not None
+    assert store.get_flight("BURST1", day) is not None
+    # ...with ONE change ping for the whole burst, not one per frame
+    assert pings.count("flights") == 1
+    # an empty queue is a no-op burst
+    assert app._drain_burst(proc, q, timeout=0.01) == 0
+
+
+def test_tracked_serials_snapshot_follows_tracker(store):
+    from tallyho.ingest import raw_in_scope
+
+    f = simulate_flight(serial="SNAP1", burst_alt=28000)
+    app, _ = _app_with_sub(store, f.land_lat, f.land_lon)
+    assert "SNAP1" not in app._tracked_serials
+    frames = [parse_frame(m) for m in f.frames]
+    app.on_frames(frames[:50])
+    assert "SNAP1" in app._tracked_serials
+    # gate semantics: a tracked flight passes even from outside the box
+    assert raw_in_scope({"serial": "SNAP1", "lat": -60.0, "lon": 100.0},
+                        app._capture_box, app._tracked_serials)
+    # full flight, then long silence: the LANDED husk is evicted from the
+    # tracker and the MQTT-gate snapshot follows on the same tick
+    app.on_frames(frames[50:])
+    app.tick(now=frames[-1].dt
+             + timedelta(seconds=app.cfg.tracker.stale_flight_seconds + 1))
+    assert "SNAP1" not in app._tracked_serials

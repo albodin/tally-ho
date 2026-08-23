@@ -261,3 +261,62 @@ def test_http_sink_unknown_or_absent_ref_sends_unauthenticated(monkeypatch):
         assert sink.send(NtfyMessage(server="https://ntfy.sh", topic="t",
                                      title="T", body="b", token_ref=ref))
         assert captured["req"].get_header("Authorization") is None
+
+
+# ---- OUTLOOK (future-launch heads-up) ---------------------------------------
+
+def _outlook_row(launch, probs, site_id="94120"):
+    return {"site_id": site_id, "site_name": "Testville",
+            "site_lat": 45.0, "site_lon": 7.0, "launch_time": launch,
+            "land_lat": 45.04, "land_lon": 7.0,
+            "land_eta": launch + timedelta(hours=2), "radius_km": 25.0,
+            "probs": probs}
+
+
+def test_outlook_sent_once_above_threshold_in_window(store):
+    subs = [_sub(store)]
+    mgr = AlertManager(Config(), store, FakeNtfySink())
+    launch = T0 + timedelta(hours=24)
+    rows = [_outlook_row(launch, {subs[0].id: 0.5})]
+    sent1 = mgr.handle_outlook(rows, subs, now=T0)
+    sent2 = mgr.handle_outlook(rows, subs, now=T0 + timedelta(hours=6))
+    assert len(sent1) == 1
+    assert "outlook" in sent1[0].title
+    assert "50%" in sent1[0].body
+    assert sent1[0].click                      # map link to the predicted landing
+    assert sent2 == []                         # de-duped forever
+    assert store.get_alert(subs[0].id, "94120@12:00", launch.date(),
+                           AlertType.OUTLOOK)
+
+
+def test_outlook_gates_probability_lead_and_watch_only(store):
+    alice = _sub(store)
+    # blank topic = watch-only: never pushed
+    store.add_subscriber(Subscriber(
+        name="carol", lat=45.0, lon=7.0, radius_km=30.0,
+        ntfy_server="https://ntfy.sh", ntfy_topic=""))
+    subs = store.list_subscribers(active_only=True)
+    watch_only = [s for s in subs if s.name == "carol"][0]
+    mgr = AlertManager(Config(), store, FakeNtfySink())
+    near = T0 + timedelta(hours=24)
+    assert mgr.handle_outlook(                 # below threshold
+        [_outlook_row(near, {alice.id: 0.05})], subs, now=T0) == []
+    assert mgr.handle_outlook(                 # beyond the lead window
+        [_outlook_row(T0 + timedelta(hours=72), {alice.id: 0.9})],
+        subs, now=T0) == []
+    assert mgr.handle_outlook(                 # already launched
+        [_outlook_row(T0 - timedelta(hours=1), {alice.id: 0.9})],
+        subs, now=T0) == []
+    assert mgr.handle_outlook(                 # watch-only location
+        [_outlook_row(near, {watch_only.id: 0.9})], subs, now=T0) == []
+
+
+def test_outlook_distinct_launches_alert_separately(store):
+    subs = [_sub(store)]
+    mgr = AlertManager(Config(), store, FakeNtfySink())
+    l1 = T0 + timedelta(hours=6)
+    l2 = T0 + timedelta(hours=18)
+    sent = mgr.handle_outlook(
+        [_outlook_row(l1, {subs[0].id: 0.4}), _outlook_row(l2, {subs[0].id: 0.4})],
+        subs, now=T0)
+    assert len(sent) == 2

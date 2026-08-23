@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import bisect
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Iterable
 
 import numpy as np
@@ -99,6 +99,17 @@ class FlightProfile:
         if t is not None:
             b.t = t if b.t is None else b.t + (t - b.t) / (n + 1)
         b.n += 1
+
+    def copy(self) -> "FlightProfile":
+        """An independent copy for cross-thread snapshots (see
+        ``Flight.snapshot``). Bins must be copied - :meth:`add_sample` mutates
+        them in place - but ``gfs_fill`` is shared: it is only ever assigned,
+        never mutated. Index caches start empty and rebuild lazily. Far cheaper
+        than ``copy.deepcopy``, which recurses into every bin's fields."""
+        out = FlightProfile(bin_size_m=self.bin_size_m, gap_fill_m=self.gap_fill_m)
+        out._bins = {i: replace(b) for i, b in self._bins.items()}
+        out.gfs_fill = self.gfs_fill
+        return out
 
     # ---- queries ----------------------------------------------------------
     def is_empty(self) -> bool:

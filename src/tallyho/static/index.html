@@ -34,6 +34,23 @@
       </table>
     </section>
 
+    <section>
+      <h2 style="display:flex; align-items:baseline; gap:10px">Future landing outlook
+        <span class="meta" id="outlook-meta"></span>
+        <button type="button" class="tiny secondary" id="outlook-refresh"
+                style="margin-left:auto"
+                title="Recompute all upcoming launches now (also checks for a newer forecast cycle)">Recompute</button>
+      </h2>
+      <table>
+        <thead><tr>
+          <th>Launch</th><th>Predicted landing</th><th>ETA</th>
+          <th>±unc</th><th>Probability</th><th>Location</th>
+        </tr></thead>
+        <tbody id="outlook"></tbody>
+      </table>
+      <div class="pager" id="outlook-pager"></div>
+    </section>
+
     <section id="history-section" style="display:none">
       <h2 style="display:flex; align-items:baseline; gap:10px">Prediction history
         <span class="meta" id="hist-title"></span>

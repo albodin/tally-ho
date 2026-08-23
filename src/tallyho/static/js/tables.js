@@ -3,29 +3,37 @@
 // in history.js, subscriber buttons (data-act) in subscribers.js.
 import { $, api, esc, fnum, hhmm } from "./util.js";
 
-// The alerts + accuracy histories grow without bound, so they're paged server-
-// side (newest first). One page per fetch keeps the initial load small; the
-// current offset lives here so an SSE-driven refetch stays on the same page.
+// The alerts + accuracy histories grow without bound (and a wide watch area
+// can put thousands of launches in the outlook), so those tables are paged
+// server-side. One page per fetch keeps the initial load small; the current
+// offset lives here so an SSE-driven refetch stays on the same page. The
+// outlook pages by launch *site* (each arriving complete with all its
+// launches), the histories by row.
 const PAGE_SIZE = 10;
+// Sites per outlook page - an expanded page is ~5-40 rows depending on how
+// many launches the horizon holds per site.
+const SITE_PAGE_SIZE = 5;
 
 // Render "‹ Newer  1-10 of 42  Older ›" into `el` and wire the buttons to
-// go(newOffset). Offset 0 is the newest row, so Prev walks toward it. Hidden
-// entirely while everything fits on one page.
-function renderPager(el, { offset, limit, total }, go) {
+// go(newOffset). Labels name the sort direction: the histories page newest →
+// older (the default), the outlook soonest → later. Hidden entirely while
+// everything fits on one page.
+function renderPager(el, { offset, limit, total }, go,
+                     [prev, next] = ["‹ Newer", "Older ›"]) {
   if (total <= limit) { el.innerHTML = ""; return; }
   const from = offset + 1, to = Math.min(offset + limit, total);
   el.innerHTML =
-    `<button class="tiny secondary" data-pg="prev" ${offset <= 0 ? "disabled" : ""}>‹ Newer</button>`
+    `<button class="tiny secondary" data-pg="prev" ${offset <= 0 ? "disabled" : ""}>${prev}</button>`
     + `<span class="muted">${from}–${to} of ${total}</span>`
-    + `<button class="tiny secondary" data-pg="next" ${to >= total ? "disabled" : ""}>Older ›</button>`;
+    + `<button class="tiny secondary" data-pg="next" ${to >= total ? "disabled" : ""}>${next}</button>`;
   el.querySelector('[data-pg="prev"]').onclick = () => go(Math.max(0, offset - limit));
   el.querySelector('[data-pg="next"]').onclick = () => go(offset + limit);
 }
 
 // Snap an offset back onto the last page when the history shrank under it
 // (rows aged out, or a "Clear history"); returns the clamped offset.
-const clampOffset = (offset, total) =>
-  total === 0 ? 0 : Math.min(offset, (Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE);
+const clampOffset = (offset, total, page = PAGE_SIZE) =>
+  total === 0 ? 0 : Math.min(offset, (Math.ceil(total / page) - 1) * page);
 
 export async function refreshFlights() {
   const rows = await api("/api/flights");
@@ -47,6 +55,113 @@ export async function refreshFlights() {
       <td><a href="#" data-hist data-serial="${esc(f.serial)}" data-day="${esc(f.launch_day)}">history</a></td>
     </tr>`;
   }).join("");
+}
+
+// The busy tag names the stage a refresh is in ("done of total" counts are
+// completed work, so they can sit at 0/N while the first item runs). Unknown
+// stages and the requested-but-not-started window fall back to the old label.
+function outlookBusyLabel(data) {
+  if (!data.busy) return "";
+  const p = data.progress;
+  if (!p) return "recomputing…";
+  if (p.stage === "download") return `downloading forecast ${p.done}/${p.total}…`;
+  if (p.stage === "sites") return "finding launch sites…";
+  if (p.stage === "predict") return `predicting launches ${p.done}/${p.total}…`;
+  return "recomputing…";
+}
+
+// Collapsed outlook site groups survive rerenders (the 15 s poll and SSE
+// refetches rebuild the tbody) and page reloads: the collapsed site_ids live
+// in localStorage and the render re-reads them every time.
+const COLLAPSED_KEY = "tallyho.outlookCollapsed";
+const loadCollapsed = () => {
+  try { return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY)) || []); }
+  catch { return new Set(); }
+};
+const saveCollapsed = (set) => {
+  try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...set])); } catch { /* ignore */ }
+};
+
+let outlookOffset = 0, outlookData = null;
+
+// Rebuild the grouped tbody from the last /api/outlook payload: one clickable
+// header row per site (caret, name, summary), its launches beneath - omitted
+// entirely while the site is collapsed, with the best probability folded into
+// the summary so nothing actionable is hidden.
+function renderOutlookRows(data) {
+  const collapsed = loadCollapsed();
+  $("outlook").innerHTML = data.sites.map(s => {
+    const folded = collapsed.has(s.site_id);
+    const summary = `· ${s.n_launches} launch${s.n_launches === 1 ? "" : "es"}`
+      + ` · next ${hhmm(s.rows[0].launch_time)}`
+      + (folded ? ` · best ${Math.round(s.p_max * 100)}%` : "");
+    const head = `<tr class="group-row" data-site="${esc(s.site_id)}">
+      <td colspan="6"><span class="caret">${folded ? "▸" : "▾"}</span>${esc(s.site_name || s.site_id)}
+        <span class="muted">${summary}</span></td>
+    </tr>`;
+    if (folded) return head;
+    return head + s.rows.map(o => {
+      const land = o.land_lat != null
+        ? `<a href="https://www.openstreetmap.org/?mlat=${o.land_lat}&mlon=${o.land_lon}#map=11/${o.land_lat}/${o.land_lon}" target="_blank">${fnum(o.land_lat,4)}, ${fnum(o.land_lon,4)}</a>`
+        : "-";
+      const best = o.probs.length ? o.probs[0] : null;
+      return `<tr>
+        <td>${hhmm(o.launch_time)}</td>
+        <td>${land}</td>
+        <td>${hhmm(o.land_eta)}</td>
+        <td>${o.radius_km != null ? "±"+fnum(o.radius_km,0)+" km" : "-"}</td>
+        <td>${best ? Math.round(best.p*100)+"%" : `<span class="muted">0%</span>`}</td>
+        <td class="muted">${best ? esc(best.name) : "-"}</td>
+      </tr>`;
+    }).join("");
+  }).join("");
+}
+
+// Fold/unfold on header click, rerendering from the cached payload - no
+// refetch. Only header rows carry data-site, so the OSM links in launch rows
+// keep working.
+$("outlook").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr[data-site]");
+  if (!tr) return;
+  const set = loadCollapsed(), id = tr.dataset.site;
+  if (!set.delete(id)) set.add(id);
+  saveCollapsed(set);
+  if (outlookData) renderOutlookRows(outlookData);
+});
+
+export async function refreshOutlook() {
+  const data = await api(`/api/outlook?limit=${SITE_PAGE_SIZE}&offset=${outlookOffset}`);
+  // If we're parked past the (now shorter) end, drop to the last page and refetch.
+  const clamped = clampOffset(outlookOffset, data.total, SITE_PAGE_SIZE);
+  if (clamped !== outlookOffset) { outlookOffset = clamped; return refreshOutlook(); }
+  const meta = $("outlook-meta");
+  // server-authoritative button state: disabled while a refresh is in flight,
+  // in every open tab - the worker rings the "outlook" SSE event on both busy
+  // transitions (and "outlook_progress" per stage tick), so this refetch
+  // re-enables it when the pass finishes
+  $("outlook-refresh").disabled = !!data.busy;
+  const busyLabel = outlookBusyLabel(data);
+  const busyNote = busyLabel ? " · " + busyLabel : "";
+  if (!data.total) {
+    $("outlook").innerHTML = `<tr><td colspan="6" class="empty">No upcoming launches - the outlook is disabled, still computing, or no launch sites are near your watched locations.</td></tr>`;
+    meta.textContent = busyLabel;
+    renderPager($("outlook-pager"), { offset: 0, limit: SITE_PAGE_SIZE, total: 0 });
+    return;
+  }
+  // staleness hint: which forecast cycle these came from, computed when
+  meta.textContent = `GFS cycle ${hhmm(data.gfs_cycle)} · computed ${hhmm(data.computed_at)}` + busyNote;
+  // Only a page that provably holds the whole site set may prune collapsed
+  // ids for sites that no longer exist - a partial page proves nothing about
+  // the sites on other pages.
+  if (outlookOffset === 0 && data.total <= SITE_PAGE_SIZE) {
+    const ids = new Set(data.sites.map(s => s.site_id));
+    const set = loadCollapsed(), kept = new Set([...set].filter(id => ids.has(id)));
+    if (kept.size !== set.size) saveCollapsed(kept);
+  }
+  outlookData = data;
+  renderOutlookRows(data);
+  renderPager($("outlook-pager"), { offset: outlookOffset, limit: SITE_PAGE_SIZE, total: data.total },
+              (o) => { outlookOffset = o; refreshOutlook(); }, ["‹ Sooner", "Later ›"]);
 }
 
 let alertsOffset = 0;

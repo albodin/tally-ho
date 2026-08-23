@@ -173,6 +173,13 @@
 # preburst_min_coverage = 0.7      # publish pre-burst only when the wind column ahead
 #                                  # is known (GFS reachable or measured coverage >= this)
 # use_measured_winds = true        # ablation switch: false = model (GFS) winds only
+# workers = 0                      # prediction workers (0 = auto: half the CPU cores,
+#                                  # max 4); a busy event's flights spread across the
+#                                  # pool instead of queuing behind one worker
+# pool = "threads"                 # "threads" (cheap, shared caches, GIL-limited) or
+#                                  # "processes" (own interpreter per worker - fully
+#                                  # parallel across cores; per-process caches, settings
+#                                  # frozen at start)
 
 [roi]
 # capture_margin_km = 300.0        # capture ROI = subscriber circles + this
@@ -186,6 +193,35 @@
 # update_move_km = 5.0
 # update_throttle_seconds = 600.0
 # request_timeout_seconds = 10.0
+
+[outlook]                          # hypothetical future launches from known sites
+# Simulate the scheduled launches of nearby sites (SondeHub's site registry +
+# sites learned from your own flight history) over the next horizon_days on GFS
+# forecast winds, show the predicted landings on the dashboard, and push an
+# ntfy alert when a future launch becomes likely to land inside a watched
+# circle. Needs its own extended-horizon GFS download (see gfs_* below).
+# enabled = false                  # simulate upcoming launches + alert ahead of time
+# horizon_days = 3                 # how far ahead to simulate (0p50 forecasts reach ~10 days)
+# site_margin_km = 150.0           # consider sites within radius + this of a watched location
+# launch_offset_minutes = -45.0    # balloons release before the listed synoptic hour
+# refresh_hours = 6.0              # recompute at least this often (also on new GFS cycle / ROI change)
+# notify_lead_hours = 48.0         # alert only for launches within this window (the map shows all)
+# notify_probability = 0.15        # alert when this fraction of ensemble members lands inside
+# wind_sigma_scale = 1.0           # widen the ensemble wind spread for long-lead forecasts
+# workers = 0                      # parallel launch simulations per refresh (0 = auto:
+#                                  # half the CPU cores, max 4); reniced like the
+#                                  # prediction workers, so live tracking stays favored
+# "threads" or "processes": a sweep is hundreds of independent small-array
+# numpy ensembles, which barely release the GIL - a 12-thread pool measures
+# ~1.2 cores of 32. Processes actually use the cores, at a spawn per refresh
+# and a per-process copy of the cubes/tiles it touches. Worth it for a wide
+# horizon on a many-core host.
+# pool = "threads"
+# max_launches = 0                 # cap planned launches per refresh, first-come (0 = no cap)
+# gfs_product = "pgrb2.0p50"       # coarser grid for the extended hours (~1/4 the download)
+# gfs_path = ""                    # empty = share the [gfs] cache dir (product-scoped, safe); set for a separate dir
+# gfs_step_hours = 3               # forecast-hour step of the extended download
+# gfs_keep_hours = 18.0            # prune outlook cycles older than this (~1 GB/cycle at 3 days)
 
 [dem]
 # path = "dem"                     # directory of DEM tiles
@@ -201,12 +237,25 @@
 # download_check_seconds = 300.0
 # download_workers = 4             # parallel tile fetches per pass (1..16)
 # download_url = "https://copernicus-dem-30m.s3.amazonaws.com/{name}/{name}.tif"
+# Terrain is read as whole tiles and sampled with numpy (~0.5 us a point, vs
+# ~180 us for a rasterio read per point). This caps the per-process resident
+# set, evicted least-recently-used; a GLO-30 1°x1° tile is 52 MB. Worker
+# processes split it between them, so it bounds a pool's total, not each
+# member. Raise it when predicting over a wide area, 0 to disable the cache.
+# tile_cache_mb = 2048.0
+# Keep each decoded tile as a raw `<tile>.tif.dem/` sidecar next to the GeoTIFF
+# and memory-map it: all processes share one physical copy, the kernel reclaims
+# the pages under pressure, and mapped tiles cost nothing against
+# tile_cache_mb. ~52 MB disk per GLO-30 tile; a read-only DEM mount silently
+# falls back to in-RAM tiles.
+# tile_store = true
 
 [gfs]
 # path = "gfs"                     # GRIB cache filled by the in-app downloader
 # enabled = false                  # fallback wind source; the setup wizard asks
 # download_cadence_hours = 6.0
 # download_in_process = true       # run the downloader as an in-app timer thread
+# download_workers = 4             # concurrent forecast-hour fetches per cycle (1..16)
 # Defaults download hourly forecast steps f000..f012 of UGRD/VGRD/HGT/TMP on
 # isobaric levels; the predictor interpolates the wind 4-D (lat, lon, alt, time)
 # along the trajectory.
@@ -215,9 +264,27 @@
 # A cycle only becomes usable this long after its run time (GFS publishes
 # ~3.5-4 h late); keeps backtests honest, a no-op for live caches.
 # publication_latency_hours = 3.8
-# Downloaded files are level-subset but spatially global; only a ±window_deg
-# subgrid around the flight is loaded into memory (a global cube is ~1 GB).
-# window_deg = 5.0
+# Decoding a GRIB file costs the same whatever area comes out of it (cfgrib
+# scans every message header), so by default the whole grid is decoded once per
+# file and shared by every flight and launch site. Set false to decode only a
+# ±window_deg subgrid per flight instead - less memory, but a re-decode for
+# every flight or site more than ~1° from the last one.
+# global_cubes = true
+# window_deg = 5.0                 # subgrid half-width when global_cubes = false
+# Memory budget for decoded in-RAM cubes (LRU-evicted). Size it to hold a
+# bracketing PAIR: a 0.25° global cube is ~1.1 GB as float64 at current level
+# counts (~275 MB at 0.5°). Worker processes split it between them;
+# memory-mapped cubes (see cube_store) cost nothing against it, and the
+# actively-sampled pair is never evicted even over budget.
+# cube_cache_mb = 3072.0
+# Keep each decoded global cube as a raw float32 `<file>.cube/` sidecar next to
+# the GRIB and memory-map it: one decode per file machine-wide (concurrent
+# misses queue on a file lock - two flights in the same area never decode the
+# same data twice, even across worker processes), all processes share one
+# physical copy, and the kernel reclaims the pages under pressure. Costs about
+# half the decoded cube in disk (~140 MB per 0.5° file, ~550 MB per 0.25°),
+# pruned with its GRIB.
+# cube_store = true
 # Live downloads prune cycles older than keep_hours (~1.6 GB/cycle unpruned);
 # 0 disables. Pinned historical downloads (backtests) never prune.
 # keep_hours = 0.0
@@ -261,3 +328,7 @@
 # watch = "#7bd88f"               # active watched-location ring
 # watch_opacity = 0.95            # ring stroke (active rings; inactive stay faded)
 # watch_fill_opacity = 0.15       # ring fill
+# outlook = "#e07be0"             # future-outlook crosshair + uncertainty circle
+# outlook_fill_opacity = 0.06     # outlook uncertainty-circle fill
+# outlook_path = "#e07be0"        # outlook predicted-path line (hypothetical future flight)
+# outlook_path_opacity = 0.5

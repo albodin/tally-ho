@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import time
 from dataclasses import dataclass, field
 
 from .models import Frame
@@ -28,16 +29,19 @@ class _PerSerial:
     watermark: float = float("-inf")                # max sonde-time seen
     last_emitted_t: float = float("-inf")           # t of most recent emitted frame
     seen: dict = field(default_factory=dict)        # dedup_key -> last-seen t
+    last_push: float = 0.0                          # wall clock of last push (evict_idle)
 
 
 class ReorderBuffer:
     """Holds frames briefly and emits them de-duplicated, in datetime order."""
 
-    def __init__(self, hold_seconds: float = 3.0, dedup_ttl_seconds: float = 60.0):
+    def __init__(self, hold_seconds: float = 3.0, dedup_ttl_seconds: float = 60.0,
+                 clock=time.monotonic):
         self.hold_seconds = hold_seconds
         self.dedup_ttl_seconds = dedup_ttl_seconds
         self._serials: dict[str, _PerSerial] = {}
         self._counter = itertools.count()  # tiebreaker → stable heap ordering
+        self._clock = clock                # injectable for tests
 
     def push(self, frame: Frame) -> list[Frame]:
         """Accept a frame; return the (possibly empty) list now safe to process,
@@ -45,6 +49,7 @@ class ReorderBuffer:
         ps = self._serials.get(frame.serial)
         if ps is None:
             ps = self._serials[frame.serial] = _PerSerial()
+        ps.last_push = self._clock()   # any arrival (even a dup) proves liveness
 
         key = frame.dedup_key
         if key in ps.seen:
@@ -70,6 +75,21 @@ class ReorderBuffer:
             if ps is None:
                 continue
             out.extend(self._drain(ps, release_before=float("inf")))
+        return out
+
+    def evict_idle(self, idle_seconds: float) -> list[Frame]:
+        """Flush and forget serials with no arrival (wall clock) for
+        ``idle_seconds``. Without this, every serial ever pushed keeps its
+        per-serial state - and any tail frames still inside the hold window
+        when it went quiet - forever. Returns the flushed frames so the caller
+        can process them instead of losing the tail."""
+        cutoff = self._clock() - idle_seconds
+        out: list[Frame] = []
+        for serial, ps in list(self._serials.items()):
+            if ps.last_push >= cutoff:
+                continue
+            out.extend(self._drain(ps, release_before=float("inf")))
+            del self._serials[serial]
         return out
 
     def _drain(self, ps: _PerSerial, release_before: float) -> list[Frame]:

@@ -21,6 +21,17 @@ opened datasets cached. :func:`make_ground_model` picks per
 ``dem.source`` (auto/glo30/tiles) when enabled, tiles are present and rasterio
 is importable, else degrades to flat ground.
 
+Both raster models sample whole resident tiles with numpy, and both expose
+``batch(lats, lons)`` alongside the scalar call - an ensemble asks for ~100k
+elevations per prediction, and a rasterio windowed read per point is ~340x the
+cost of the vectorised sample. Batching applies cell memoisation exactly as
+the scalar path does, so it changes speed and nothing else. With
+``dem.tile_store`` (default) a decoded tile is written once as a ``.dem``
+sidecar next to its GeoTIFF and memory-mapped by every process that needs it -
+one physical copy machine-wide, reclaimable by the kernel, costing nothing
+against ``dem.tile_cache_mb``; with the store off (or a read-only DEM mount)
+tiles are held in RAM per process, LRU-evicted within the budget.
+
 Tiles get on disk one of two ways: :func:`download_dem_tiles` pulls the GLO-30
 tiles covering a bbox from the AWS Open Data mirror (the app runs it on an
 in-app timer thread when ``dem.download_in_process``), or the user drops any
@@ -37,6 +48,9 @@ import threading
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
+
+from . import mmstore
 from .config import DEMConfig
 from .geo import BBox
 
@@ -52,6 +66,9 @@ class FlatGround:
     def __call__(self, lat: float, lon: float) -> float:
         return self.elevation_m
 
+    def batch(self, lats, lons) -> np.ndarray:
+        return np.full(len(lats), self.elevation_m, dtype=float)
+
 
 class CallableGround:
     """Adapt any ``(lat, lon) -> elevation`` function to the ground interface."""
@@ -61,6 +78,9 @@ class CallableGround:
 
     def __call__(self, lat: float, lon: float) -> float:
         return self.fn(lat, lon)
+
+    def batch(self, lats, lons) -> np.ndarray:
+        return np.array([self.fn(la, lo) for la, lo in zip(lats, lons)], dtype=float)
 
 
 def tile_name(lat: float, lon: float) -> str:
@@ -114,39 +134,326 @@ def sample_bilinear(ds, lat: float, lon: float, fallback: float = 0.0) -> float:
     return float(np.sum(w * vals))
 
 
-class CopernicusDEM:
-    """Bilinear ground lookups into GLO-30 tiles via rasterio."""
+class _ResidentTile:
+    """One raster held whole in RAM and sampled with numpy.
 
-    # memo cache size cap; entries are one float per ~30 m cell, so this stays
-    # a few MB while easily covering a whole descent's worth of lookups
+    The vectorised twin of :func:`sample_bilinear` - same clamping, same
+    nodata handling, same arithmetic, agreeing with it to ~1e-13 m - but
+    reading from an array already in memory instead of a rasterio windowed
+    read per point. The inverse affine is kept as its six coefficients so
+    rotated rasters work too, though DEM grids are north-up in practice."""
+
+    __slots__ = ("arr", "_ia", "_ib", "_ic", "_id", "_ie", "_if", "nodata",
+                 "mmapped")
+
+    def __init__(self, ds):
+        self.arr = ds.read(1)
+        inv = ~ds.transform
+        self._ia, self._ib, self._ic = inv.a, inv.b, inv.c
+        self._id, self._ie, self._if = inv.d, inv.e, inv.f
+        nodata = getattr(ds, "nodata", None)
+        self.nodata = float(nodata) if nodata is not None else None
+        self.mmapped = False
+
+    @classmethod
+    def from_parts(cls, arr, inv: tuple, nodata: float | None,
+                   mmapped: bool) -> "_ResidentTile":
+        """Rebuild a tile from stored parts (see the tile store in
+        ``_RasterGround._resident``) instead of a rasterio read."""
+        t = cls.__new__(cls)
+        t.arr = arr
+        t._ia, t._ib, t._ic, t._id, t._ie, t._if = (float(x) for x in inv)
+        t.nodata = float(nodata) if nodata is not None else None
+        t.mmapped = mmapped
+        return t
+
+    @property
+    def nbytes(self) -> int:
+        return self.arr.nbytes
+
+    @property
+    def weight(self) -> int:
+        """Cost against the tile budget: nothing when memory-mapped - those
+        pages are shared, kernel-reclaimable page cache, not memory this
+        process is holding."""
+        return 0 if self.mmapped else self.arr.nbytes
+
+    def sample(self, lats: np.ndarray, lons: np.ndarray,
+               fallback: float) -> np.ndarray:
+        h, w = self.arr.shape
+        col_f = self._ia * lons + self._ib * lats + self._ic
+        row_f = self._id * lons + self._ie * lats + self._if
+        c0 = np.clip(np.floor(col_f), 0, w - 2).astype(np.intp)
+        r0 = np.clip(np.floor(row_f), 0, h - 2).astype(np.intp)
+        fc = np.clip(col_f - c0, 0.0, 1.0)
+        fr = np.clip(row_f - r0, 0.0, 1.0)
+        c1, r1 = c0 + 1, r0 + 1
+        v00, v01 = self.arr[r0, c0], self.arr[r0, c1]
+        v10, v11 = self.arr[r1, c0], self.arr[r1, c1]
+        if self.nodata is not None:
+            block = np.stack((v00, v01, v10, v11)).astype(float)
+            bad = block == self.nodata
+            n_ok = (~bad).sum(axis=0)
+            # nodata corners take the block's mean of the good ones, as
+            # sample_bilinear's nan_to_num(nanmean) does; nansum/count avoids
+            # numpy's all-NaN warning on a fully-nodata block
+            mean = np.where(n_ok > 0,
+                            np.where(bad, 0.0, block).sum(axis=0)
+                            / np.maximum(n_ok, 1), 0.0)
+            block = np.where(bad, mean, block)
+            v00, v01, v10, v11 = block
+            out = ((1.0 - fr) * ((1.0 - fc) * v00 + fc * v01)
+                   + fr * ((1.0 - fc) * v10 + fc * v11))
+            return np.where(n_ok == 0, fallback, out)
+        return ((1.0 - fr) * ((1.0 - fc) * v00 + fc * v01)
+                + fr * ((1.0 - fc) * v10 + fc * v11))
+
+
+class _RasterGround:
+    """Shared machinery of the two raster-backed ground models: per-cell
+    memoisation, the RAM-resident tile cache, and the scalar/batch lookups.
+
+    Subclasses supply the tile-resolution policy - ``_MEMO_SCALE`` (cells per
+    degree, the raster's native resolution), ``_tile_key(lat, lon)`` naming the
+    tile covering a point, and ``_dataset(key)`` opening it."""
+
     _MEMO_MAX = 200_000
+    _MEMO_SCALE = 3600.0
 
-    def __init__(self, path: str, fallback_elevation_m: float = 0.0):
-        self.path = Path(path)
-        self.fallback = fallback_elevation_m
+    def _init_raster(self, fallback: float, tile_cache_mb: float,
+                     tile_store: bool = True) -> None:
+        self.fallback = fallback
         self._lock = threading.Lock()
-        self._datasets: dict[str, object] = {}   # tile name -> open rasterio dataset
-        self._missing: set[str] = set()
-        # The integrator queries ground every 1 s sim step (thousands of reads
-        # per prediction, re-run per telemetry frame), and consecutive steps
-        # often fall in the same DEM cell. Memoise per 1-arcsec cell - GLO-30's
-        # native resolution - so repeat lookups skip the raster read entirely.
+        self._datasets: dict[str, object] = {}   # tile key -> open rasterio dataset
+        # The integrator queries ground every step (thousands of reads per
+        # prediction, re-run per telemetry frame), and consecutive steps often
+        # fall in the same DEM cell. Memoise per native-resolution cell so
+        # repeat lookups skip the raster entirely - and so that a batched
+        # lookup returns exactly what a sequence of scalar ones would.
         self._memo: dict[tuple[int, int], float] = {}
+        self._memo_old: dict[tuple[int, int], float] = {}
+        self._tile_budget = max(0.0, tile_cache_mb) * 1e6
+        self._tile_store = tile_store
+        self._tile_arrays: dict[str, _ResidentTile] = {}
+        self._tile_bytes = 0
 
+    # ---- subclass hooks -----------------------------------------------------
+    def _tile_key(self, lat: float, lon: float) -> str | None:
+        raise NotImplementedError
+
+    def _dataset(self, key: str):
+        raise NotImplementedError
+
+    # ---- resident tiles -----------------------------------------------------
+    def _resident(self, key: str, ds) -> _ResidentTile | None:
+        """The resident array for a tile - memory-mapped from a ``.dem``
+        sidecar when the tile store is on, else read whole into RAM. None when
+        the cache is disabled or the read failed - callers fall back to
+        per-point rasterio reads. Call under ``_lock``."""
+        if self._tile_budget <= 0:
+            return None
+        tile = self._tile_arrays.pop(key, None)
+        if tile is not None:
+            self._tile_arrays[key] = tile        # LRU: a hit refreshes recency
+            return tile
+        tile = self._tile_from_store(ds) if self._tile_store else None
+        if tile is None:
+            try:
+                tile = _ResidentTile(ds)
+            except Exception:
+                log.exception("could not read %s into memory; using per-point reads",
+                              key)
+                return None
+            if self._tile_store:
+                # Persist the decoded array so every other process (and the
+                # next run) maps this one copy instead of re-reading its own.
+                tile = self._tile_to_store(ds, tile) or tile
+        while self._tile_arrays and self._tile_bytes + tile.weight > self._tile_budget:
+            k, old = next(iter(self._tile_arrays.items()))
+            del self._tile_arrays[k]
+            self._tile_bytes -= old.weight
+        self._tile_arrays[key] = tile
+        self._tile_bytes += tile.weight
+        return tile
+
+    @staticmethod
+    def _store_paths(ds) -> tuple[str, dict] | None:
+        """``(sidecar dir, source stamp)`` for a dataset's tile store, or None
+        when the dataset has no usable on-disk path (test fakes, VRTs)."""
+        path = str(getattr(ds, "name", "") or "")
+        if not path:
+            return None
+        stamp = mmstore.src_stamp(path)
+        if not stamp:
+            return None
+        return path + ".dem", stamp
+
+    def _tile_from_store(self, ds) -> _ResidentTile | None:
+        got = self._store_paths(ds)
+        if got is None:
+            return None
+        store, stamp = got
+        loaded = mmstore.load_dir(store, expect=stamp)
+        if loaded is None:
+            return None
+        meta, arrays = loaded
+        try:
+            return _ResidentTile.from_parts(arrays["arr"], meta["inv"],
+                                            meta.get("nodata"), mmapped=True)
+        except (KeyError, ValueError, TypeError):
+            return None
+
+    def _tile_to_store(self, ds, tile: _ResidentTile) -> _ResidentTile | None:
+        got = self._store_paths(ds)
+        if got is None:
+            return None
+        store, stamp = got
+        with mmstore.locked(store + ".lock"):
+            other = self._tile_from_store(ds)   # raced: map the winner's copy
+            if other is not None:
+                return other
+            meta = {"inv": [tile._ia, tile._ib, tile._ic,
+                            tile._id, tile._ie, tile._if],
+                    "nodata": tile.nodata, **stamp}
+            if not mmstore.save_dir(store, {"arr": tile.arr}, meta):
+                return None                     # read-only mount: RAM tile it is
+            return self._tile_from_store(ds)
+
+    def _recall(self, cell: tuple[int, int]) -> float | None:
+        """This cell's memoised elevation, from either generation."""
+        hit = self._memo.get(cell)
+        if hit is None:
+            hit = self._memo_old.get(cell)
+        return hit
+
+    def _remember(self, cell: tuple[int, int], elev: float) -> None:
+        """Memoise a cell, retiring the older half of the cache when full.
+
+        Two generations rather than pop-oldest-on-insert: popping a dict's
+        first key repeatedly leaves a growing run of tombstones that
+        ``next(iter(...))`` must walk past, so each insert past the cap creeps
+        toward O(n) - measured at 92 us a call and 61% of a whole prediction
+        once the ensemble started asking for ~800k elevations. Rotating costs
+        one dict drop per _MEMO_MAX inserts and keeps every other operation a
+        plain dict hit."""
+        if len(self._memo) >= self._MEMO_MAX:
+            self._memo_old = self._memo
+            self._memo = {}
+        self._memo[cell] = elev
+
+    def _cell(self, lat: float, lon: float) -> tuple[int, int]:
+        return (int(lat * self._MEMO_SCALE), int(lon * self._MEMO_SCALE))
+
+    # ---- lookups ------------------------------------------------------------
     def __call__(self, lat: float, lon: float) -> float:  # pragma: no cover - needs rasterio+tiles
-        cell = (int(lat * 3600.0), int(lon * 3600.0))
+        cell = self._cell(lat, lon)
         with self._lock:
-            hit = self._memo.get(cell)
+            hit = self._recall(cell)
             if hit is not None:
                 return hit
-            ds = self._open(tile_name(lat, lon))
+            key = self._tile_key(lat, lon)
+            ds = self._dataset(key) if key is not None else None
             if ds is None:
                 return self.fallback
-            elev = sample_bilinear(ds, lat, lon)
-            while len(self._memo) >= self._MEMO_MAX:
-                self._memo.pop(next(iter(self._memo)))   # FIFO, not clear()
-            self._memo[cell] = elev
+            tile = self._resident(key, ds)
+            if tile is None:
+                elev = sample_bilinear(ds, lat, lon, fallback=self.fallback)
+            else:
+                elev = float(tile.sample(np.array([lat]), np.array([lon]),
+                                         self.fallback)[0])
+            self._remember(cell, elev)
             return elev
+
+    def batch(self, lats, lons) -> np.ndarray:  # pragma: no cover - needs rasterio+tiles
+        """Elevations for many points at once - one vectorised sample per tile
+        touched, instead of a rasterio read per point.
+
+        Memoisation is applied exactly as the scalar path applies it: the first
+        point falling in a cell fixes that cell's value for every later point,
+        within this batch and after it. So a batched descent lands where a
+        per-point one does, to the bit - this buys speed only."""
+        lat_l = np.asarray(lats, dtype=float).tolist()
+        lon_l = np.asarray(lons, dtype=float).tolist()
+        out = np.empty(len(lat_l), dtype=float)
+        with self._lock:
+            cells = []
+            need: dict[tuple[int, int], int] = {}   # cell -> first point needing it
+            for i, (la, lo) in enumerate(zip(lat_l, lon_l)):
+                cell = self._cell(la, lo)
+                cells.append(cell)
+                hit = self._recall(cell)
+                if hit is not None:
+                    out[i] = hit
+                else:
+                    need.setdefault(cell, i)
+            if need:
+                fresh = self._sample_cells(need, lat_l, lon_l)
+                for i, cell in enumerate(cells):
+                    val = fresh.get(cell)
+                    if val is not None:
+                        out[i] = val
+        return out
+
+    def _sample_cells(self, need: dict, lat_l: list,
+                      lon_l: list) -> dict:  # pragma: no cover - needs rasterio+tiles
+        """One representative point per unseen cell, grouped so each tile is
+        opened and sampled once. Cells over a missing tile take the fallback
+        without being memoised - the tile may be downloaded later. Call under
+        ``_lock``."""
+        by_tile: dict[str | None, list[tuple[tuple[int, int], int]]] = {}
+        for cell, i in need.items():
+            by_tile.setdefault(self._tile_key(lat_l[i], lon_l[i]), []).append((cell, i))
+        fresh: dict[tuple[int, int], float] = {}
+        for key, items in by_tile.items():
+            ds = self._dataset(key) if key is not None else None
+            if ds is None:
+                for cell, _ in items:
+                    fresh[cell] = self.fallback
+                continue
+            tile = self._resident(key, ds)
+            if tile is None:
+                vals = [sample_bilinear(ds, lat_l[i], lon_l[i], fallback=self.fallback)
+                        for _, i in items]
+            else:
+                idx = [i for _, i in items]
+                vals = tile.sample(np.array([lat_l[i] for i in idx]),
+                                   np.array([lon_l[i] for i in idx]),
+                                   self.fallback).tolist()
+            for (cell, _), val in zip(items, vals):
+                self._remember(cell, float(val))
+                fresh[cell] = float(val)
+        return fresh
+
+    def close(self) -> None:  # pragma: no cover
+        with self._lock:
+            self._tile_arrays.clear()
+            self._tile_bytes = 0
+            for ds in self._datasets.values():
+                try:
+                    ds.close()
+                except Exception:
+                    pass
+            self._datasets.clear()
+            self._memo.clear()
+            self._memo_old.clear()
+
+
+class CopernicusDEM(_RasterGround):
+    """Bilinear ground lookups into GLO-30 tiles via rasterio."""
+
+    _MEMO_SCALE = 3600.0     # GLO-30's native 1-arcsec cell
+
+    def __init__(self, path: str, fallback_elevation_m: float = 0.0,
+                 tile_cache_mb: float = 2048.0, tile_store: bool = True):
+        self.path = Path(path)
+        self._missing: set[str] = set()
+        self._init_raster(fallback_elevation_m, tile_cache_mb, tile_store)
+
+    def _tile_key(self, lat: float, lon: float) -> str:
+        return tile_name(lat, lon)
+
+    def _dataset(self, key: str):  # pragma: no cover - needs rasterio+tiles
+        return self._open(key)
 
     def _open(self, name: str):  # pragma: no cover - needs rasterio+tiles
         if name in self._datasets:
@@ -171,18 +478,8 @@ class CopernicusDEM:
         self._missing.add(name)
         return None
 
-    def close(self) -> None:  # pragma: no cover
-        with self._lock:
-            for ds in self._datasets.values():
-                try:
-                    ds.close()
-                except Exception:
-                    pass
-            self._datasets.clear()
-            self._memo.clear()
 
-
-class IndexedDEM:
+class IndexedDEM(_RasterGround):
     """Bounds-indexed bilinear lookups into an arbitrary GeoTIFF tile set.
 
     Built for USGS 3DEP 1/3-arc-second (10 m) 1°x1° tiles - a good pick
@@ -192,17 +489,14 @@ class IndexedDEM:
     are skipped with a warning (use 3DEP's standard GeoTIFF product, which is
     geographic NAD83 ≈ WGS84 at DEM accuracy)."""
 
-    _MEMO_MAX = 200_000
+    _MEMO_SCALE = 10800.0    # 3DEP native resolution is 1/3 arcsec
 
-    def __init__(self, path: str, fallback_elevation_m: float = 0.0, opener=None):
+    def __init__(self, path: str, fallback_elevation_m: float = 0.0, opener=None,
+                 tile_cache_mb: float = 2048.0, tile_store: bool = True):
         self.path = Path(path)
-        self.fallback = fallback_elevation_m
         self._opener = opener            # injectable for tests; None → rasterio
-        self._lock = threading.Lock()
-        self._tiles: list[tuple[tuple[float, float, float, float], float, str]] | None = None
-        self._datasets: dict[str, object] = {}
-        # 3DEP native resolution is 1/3 arcsec; memoise per such cell
-        self._memo: dict[tuple[int, int], float] = {}
+        self._index_cache: list[tuple[tuple[float, float, float, float], float, str]] | None = None
+        self._init_raster(fallback_elevation_m, tile_cache_mb, tile_store)
 
     def _open_raw(self, p):
         if self._opener is not None:
@@ -219,8 +513,8 @@ class IndexedDEM:
             return None
 
     def _index(self) -> list:
-        if self._tiles is not None:
-            return self._tiles
+        if self._index_cache is not None:
+            return self._index_cache
         tiles = []
         for p in sorted(self.path.rglob("*")):
             if p.suffix.lower() not in (".tif", ".tiff"):
@@ -242,7 +536,7 @@ class IndexedDEM:
             log.warning("no usable rasters under %s; flat fallback", self.path)
         else:
             log.info("indexed %d DEM tile(s) under %s", len(tiles), self.path)
-        self._tiles = tiles
+        self._index_cache = tiles
         return tiles
 
     def _tile_for(self, lat: float, lon: float) -> str | None:
@@ -253,36 +547,17 @@ class IndexedDEM:
                     best = (res, p)
         return best[1] if best else None
 
-    def __call__(self, lat: float, lon: float) -> float:
-        cell = (int(lat * 10800.0), int(lon * 10800.0))
-        with self._lock:
-            hit = self._memo.get(cell)
-            if hit is not None:
-                return hit
-            p = self._tile_for(lat, lon)
-            if p is None:
-                return self.fallback
-            ds = self._datasets.get(p)
-            if ds is None:
-                ds = self._open_raw(p)
-                if ds is None:
-                    return self.fallback
-                self._datasets[p] = ds
-            elev = sample_bilinear(ds, lat, lon, fallback=self.fallback)
-            while len(self._memo) >= self._MEMO_MAX:
-                self._memo.pop(next(iter(self._memo)))   # FIFO, not clear()
-            self._memo[cell] = elev
-            return elev
+    def _tile_key(self, lat: float, lon: float) -> str | None:
+        return self._tile_for(lat, lon)
 
-    def close(self) -> None:
-        with self._lock:
-            for ds in self._datasets.values():
-                try:
-                    ds.close()
-                except Exception:
-                    pass
-            self._datasets.clear()
-            self._memo.clear()
+    def _dataset(self, key: str):
+        ds = self._datasets.get(key)
+        if ds is None:
+            ds = self._open_raw(key)
+            if ds is None:
+                return None
+            self._datasets[key] = ds
+        return ds
 
 
 def detect_source(path: Path) -> str:
@@ -309,9 +584,11 @@ def make_ground_model(cfg: DEMConfig) -> Callable[[float, float], float]:
     source = getattr(cfg, "source", "auto")
     if source == "auto":
         source = detect_source(path)
+    cache_mb = getattr(cfg, "tile_cache_mb", 2048.0)
+    store = getattr(cfg, "tile_store", True)
     if source == "tiles":
-        return IndexedDEM(str(path))
-    return CopernicusDEM(str(path))
+        return IndexedDEM(str(path), tile_cache_mb=cache_mb, tile_store=store)
+    return CopernicusDEM(str(path), tile_cache_mb=cache_mb, tile_store=store)
 
 
 class ReloadableGround:
@@ -331,10 +608,33 @@ class ReloadableGround:
     def __call__(self, lat: float, lon: float) -> float:
         return self._model(lat, lon)
 
+    def batch(self, lats, lons) -> np.ndarray:
+        """Many elevations at once, through whatever model is current. Read
+        ``_model`` once: a concurrent reload() must not split one batch across
+        two models."""
+        model = self._model
+        fn = getattr(model, "batch", None)
+        if fn is not None:
+            return fn(lats, lons)
+        return np.array([model(la, lo) for la, lo in zip(lats, lons)], dtype=float)
+
     def reload(self) -> None:
         old = self._model
         self._model = make_ground_model(self.cfg)
-        close = getattr(old, "close", None)
+        self._close(old)
+
+    def close(self) -> None:
+        """Release the backing model's rasterio handles and resident tiles.
+
+        Worth calling explicitly before a process exits: left to interpreter
+        finalization, open GDAL datasets are torn down in an order that raises
+        where nothing can report it any more, and a worker process ends its run
+        printing bare ``Error in sys.excepthook`` pairs."""
+        self._close(self._model)
+
+    @staticmethod
+    def _close(model) -> None:
+        close = getattr(model, "close", None)
         if close is not None:
             close()
 

@@ -77,6 +77,12 @@ def test_terrain_changes_landing_and_eta():
 class _FakeInv:
     def __init__(self, left, top, res):
         self.left, self.top, self.res = left, top, res
+        # The same mapping as its six affine coefficients (col = a*lon + b*lat
+        # + c, row = d*lon + e*lat + f) - _ResidentTile keeps these, so without
+        # them every fake silently fell back to per-point reads and the
+        # resident-tile tests exercised nothing.
+        self.a, self.b, self.c = 1.0 / res, 0.0, -left / res
+        self.d, self.e, self.f = 0.0, -1.0 / res, top / res
 
     def __mul__(self, xy):
         lon, lat = xy
@@ -357,3 +363,186 @@ def test_reloadable_ground_picks_up_downloaded_tiles(tmp_path, monkeypatch):
     from windfall.dem import CopernicusDEM
 
     assert isinstance(g._model, CopernicusDEM)   # auto-detected as glo30
+
+
+class _GradientRaster(_FakeRaster):
+    """A fake tile whose elevation varies per cell, so bilinear interpolation
+    is observable - the flat fakes above return the same number whatever the
+    sampler does, and can't tell two implementations apart."""
+
+    def __init__(self, left, bottom, right, top, res_deg, n=64, nodata=None):
+        import numpy as np
+        super().__init__(left, bottom, right, top, res_deg, 0.0, n=n)
+        self.nodata = nodata
+        rows, cols = np.mgrid[0:n, 0:n]
+        self._grid = (100.0 + 7.5 * rows + 3.25 * cols).astype(float)
+        if nodata is not None:
+            self._grid[0, 0] = nodata          # a lone hole
+            self._grid[n - 1, :] = nodata      # a fully-dead row of blocks
+
+    def read(self, band, window=None):
+        if window is None:                     # whole-tile read (resident cache)
+            return self._grid
+        (r0, r1), (c0, c1) = window
+        return self._grid[r0:r1, c0:c1]
+
+
+def _gradient_dem(tmp_path, tile_cache_mb, nodata=None, fallback=0.0):
+    from windfall.dem import IndexedDEM
+
+    raster = _GradientRaster(6.0, 44.0, 8.0, 46.0, 2 / 64.0, n=64, nodata=nodata)
+    (tmp_path / "grad.tif").touch()
+    return IndexedDEM(str(tmp_path), fallback_elevation_m=fallback,
+                      opener=lambda p: raster, tile_cache_mb=tile_cache_mb)
+
+
+_GRAD_POINTS = [(44.05 + 0.031 * i, 6.05 + 0.047 * i) for i in range(40)]
+
+
+def test_ground_batch_matches_scalar_lookups(tmp_path):
+    """batch() returns exactly what the same points asked one at a time
+    return - including how cell memoisation quantises them - so switching the
+    ensemble to batched lookups changes speed and nothing else."""
+    lats = [la for la, _ in _GRAD_POINTS]
+    lons = [lo for _, lo in _GRAD_POINTS]
+    scalar = _gradient_dem(tmp_path, tile_cache_mb=64.0)
+    want = [scalar(la, lo) for la, lo in _GRAD_POINTS]
+
+    batched = _gradient_dem(tmp_path, tile_cache_mb=64.0)
+    got = batched.batch(lats, lons)
+
+    assert list(got) == pytest.approx(want)
+    assert len(set(want)) > 1, "gradient tile should give varying elevations"
+
+
+def test_resident_tile_matches_per_point_reads(tmp_path):
+    """The RAM-resident numpy sampler agrees with the rasterio windowed read
+    it replaces; tile_cache_mb = 0 keeps the old path available."""
+    lats = [la for la, _ in _GRAD_POINTS]
+    lons = [lo for _, lo in _GRAD_POINTS]
+    resident = _gradient_dem(tmp_path, tile_cache_mb=64.0).batch(lats, lons)
+    windowed = _gradient_dem(tmp_path, tile_cache_mb=0.0).batch(lats, lons)
+    assert list(resident) == pytest.approx(list(windowed))
+
+
+def test_resident_tile_handles_nodata_like_windowed_reads(tmp_path):
+    """Blocks with some nodata corners take the good corners' mean; blocks with
+    none left fall back - both paths agreeing, as the flat-earth fallback for a
+    fully-dead block is what stops a hole becoming a landing at 0 m."""
+    pts = [(44.0 + 0.02 * i, 6.0 + 0.013 * i) for i in range(50)]
+    pts += [(45.999, 7.999), (44.001, 6.001)]     # the dead row and the hole
+    lats = [la for la, _ in pts]
+    lons = [lo for _, lo in pts]
+    resident = _gradient_dem(tmp_path, 64.0, nodata=-9999.0, fallback=-1.0)
+    windowed = _gradient_dem(tmp_path, 0.0, nodata=-9999.0, fallback=-1.0)
+    assert list(resident.batch(lats, lons)) == pytest.approx(
+        list(windowed.batch(lats, lons)))
+
+
+def test_memo_rotation_bounds_the_cache(tmp_path):
+    """The memo retires a whole generation instead of popping the oldest key
+    per insert: popping the first key of a dict repeatedly leaves tombstones
+    that next(iter(...)) must walk, which measured 92 us a call once the
+    ensemble asked for ~800k elevations."""
+    dem = _gradient_dem(tmp_path, tile_cache_mb=64.0)
+    dem._MEMO_MAX = 100
+    for i in range(1000):
+        dem(44.0 + i * 1e-4, 6.0 + i * 1e-4)
+    assert len(dem._memo) <= dem._MEMO_MAX
+    assert len(dem._memo_old) <= dem._MEMO_MAX
+    # a point just memoised is still served from the live generation
+    assert dem(44.0 + 999e-4, 6.0 + 999e-4) == pytest.approx(
+        dem.batch([44.0 + 999e-4], [6.0 + 999e-4])[0])
+
+
+def test_tile_cache_evicts_by_bytes(tmp_path):
+    """The resident set is bounded by dem.tile_cache_mb, not tile count."""
+    from windfall.dem import IndexedDEM
+
+    rasters = {
+        f"t{i}.tif": _GradientRaster(6.0 + 3 * i, 44.0, 8.0 + 3 * i, 46.0,
+                                     2 / 64.0, n=64)
+        for i in range(4)
+    }
+    for name in rasters:
+        (tmp_path / name).touch()
+    one_tile_mb = 64 * 64 * 8 / 1e6
+    dem = IndexedDEM(str(tmp_path),
+                     opener=lambda p: rasters.get(str(p).rsplit("/", 1)[-1]),
+                     tile_cache_mb=one_tile_mb * 2.5)
+    for i in range(4):
+        dem.batch([45.0], [6.5 + 3 * i])
+    assert len(dem._tile_arrays) <= 2
+    assert dem._tile_bytes <= one_tile_mb * 2.5 * 1e6
+
+
+# ---- the tile store (decode once, mmap everywhere) ---------------------------
+
+def _named_gradient_dem(tmp_path, tile_cache_mb=64.0, nodata=None,
+                        tile_store=True):
+    """A gradient DEM whose fake dataset carries a real on-disk ``name`` -
+    what the tile store keys its sidecar and source stamp on."""
+    from windfall.dem import IndexedDEM
+
+    tif = tmp_path / "grad.tif"
+    if not tif.exists():
+        tif.write_bytes(b"pretend-geotiff")
+    raster = _GradientRaster(6.0, 44.0, 8.0, 46.0, 2 / 64.0, n=64,
+                             nodata=nodata)
+    raster.name = str(tif)
+    return IndexedDEM(str(tmp_path), opener=lambda p: raster,
+                      tile_cache_mb=tile_cache_mb, tile_store=tile_store)
+
+
+def test_tile_store_writes_sidecar_and_maps_it(tmp_path):
+    lats = [la for la, _ in _GRAD_POINTS]
+    lons = [lo for _, lo in _GRAD_POINTS]
+    plain = _named_gradient_dem(tmp_path, tile_store=False).batch(lats, lons)
+
+    dem = _named_gradient_dem(tmp_path)
+    stored = dem.batch(lats, lons)
+    assert (tmp_path / "grad.tif.dem").is_dir()     # sidecar written
+    tile = next(iter(dem._tile_arrays.values()))
+    assert tile.mmapped
+    assert dem._tile_bytes == 0                     # mapped tiles weigh nothing
+    assert stored == pytest.approx(plain.tolist())
+
+    # a second consumer (another process, in production) maps the same sidecar
+    again = _named_gradient_dem(tmp_path)
+    assert again.batch(lats, lons) == pytest.approx(plain.tolist())
+    assert next(iter(again._tile_arrays.values())).mmapped
+
+
+def test_tile_store_preserves_nodata_handling(tmp_path):
+    lats = [44.02, 45.99]                            # near the dead row/hole
+    lons = [6.02, 7.99]
+    plain = _named_gradient_dem(tmp_path, nodata=-9999.0,
+                                tile_store=False).batch(lats, lons)
+    stored = _named_gradient_dem(tmp_path, nodata=-9999.0).batch(lats, lons)
+    assert stored == pytest.approx(plain.tolist())
+
+
+def test_tile_store_unwritable_falls_back_to_ram(tmp_path, monkeypatch):
+    import windfall.mmstore as mmstore
+
+    monkeypatch.setattr(mmstore, "save_dir", lambda *a, **k: False)
+    lats = [la for la, _ in _GRAD_POINTS]
+    lons = [lo for _, lo in _GRAD_POINTS]
+    plain = _named_gradient_dem(tmp_path, tile_store=False).batch(lats, lons)
+    dem = _named_gradient_dem(tmp_path)
+    assert dem.batch(lats, lons) == pytest.approx(plain.tolist())
+    tile = next(iter(dem._tile_arrays.values()))
+    assert not tile.mmapped                          # RAM tile, budget applies
+    assert dem._tile_bytes == tile.nbytes
+
+
+def test_tile_store_stale_after_tile_change(tmp_path):
+    lats = [la for la, _ in _GRAD_POINTS]
+    lons = [lo for _, lo in _GRAD_POINTS]
+    _named_gradient_dem(tmp_path).batch(lats, lons)  # writes the sidecar
+    (tmp_path / "grad.tif").write_bytes(b"a different, re-downloaded tile!")
+    dem = _named_gradient_dem(tmp_path)
+    got = dem.batch(lats, lons)                      # stale sidecar rejected
+    assert got == pytest.approx(
+        _named_gradient_dem(tmp_path, tile_store=False).batch(lats, lons).tolist())
+    assert next(iter(dem._tile_arrays.values())).mmapped   # re-written, re-mapped

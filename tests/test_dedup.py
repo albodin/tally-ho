@@ -73,3 +73,17 @@ def test_dedup_keys_expire(monkeypatch):
     buf.push(mk("A", 2, 100.0))   # far ahead → expires old dedup keys
     ps = buf._serials["A"]
     assert (("A", 1)) not in ps.seen
+
+
+def test_evict_idle_flushes_and_forgets():
+    now = [0.0]
+    buf = ReorderBuffer(hold_seconds=5.0, clock=lambda: now[0])
+    buf.push(mk("A", 1, 0.0))
+    buf.push(mk("A", 2, 1.0))          # both held: inside the hold window
+    now[0] = 100.0
+    buf.push(mk("B", 1, 0.0))
+    out = buf.evict_idle(idle_seconds=60.0)
+    # A went quiet: its held tail is flushed (not lost) and its state forgotten
+    assert [(f.serial, f.frame) for f in out] == [("A", 1), ("A", 2)]
+    assert "A" not in buf._serials
+    assert "B" in buf._serials         # still fresh - untouched
