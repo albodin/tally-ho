@@ -14,7 +14,7 @@ import pytest
 from tallyho.app import App
 from tallyho.backfill import HistoryFetcher, merge_history
 from tallyho.config import IngestConfig
-from tallyho.models import Subscriber
+from tallyho.models import AlertType, Subscriber
 from tallyho.notify import FakeNtfySink
 from tallyho.store import Store
 from windfall.geo import haversine_km
@@ -64,6 +64,31 @@ def test_merge_history_splices_only_newer_live_frames(flight):
     assert [f.t for f in merged] == [f.t for f in frames[:14]]
     # no history at all → the live frames stand alone
     assert [f.t for f in merge_history(None, live, "S1234567")] == \
+        [f.t for f in live]
+
+
+def test_merge_history_cuts_at_a_long_silence(flight):
+    """A reused serial: SondeHub hands back an old flight months earlier along
+    with today's. Only the trailing run after the last long silence survives,
+    so the old ascent/burst can't make today's climbing sonde look like it is
+    descending."""
+    old = [dict(m) for m in flight.frames[:20]]
+    months = 120 * 86400
+    for m in old:   # the same frames, shifted four months back
+        t = datetime.fromisoformat(m["datetime"].replace("Z", "+00:00")) \
+            - timedelta(seconds=months)
+        m["datetime"] = t.isoformat().replace("+00:00", "Z")
+    today = flight.frames[:20]
+    merged = merge_history(old + today, [], "S1234567",
+                           max_gap_seconds=6 * 3600)
+    want = [parse_frame(m) for m in today]
+    assert [f.t for f in merged] == [f.t for f in want]
+    # no limit (or a gap shorter than the silence) keeps everything
+    assert len(merge_history(old + today, [], "S1234567")) == 40
+    # a live tail after a long silence stands alone too
+    live = [parse_frame(m) for m in today[10:]]
+    assert [f.t for f in merge_history(old, live, "S1234567",
+                                       max_gap_seconds=6 * 3600)] == \
         [f.t for f in live]
 
 
@@ -211,7 +236,7 @@ def test_first_heard_descending_predicts_right_after_backfill(store):
     assert pred is not None
     assert haversine_km(pred["land_lat"], pred["land_lon"],
                         f.land_lat, f.land_lon) < 10.0
-    assert any("inbound" in m.title.lower() for m in sink.sent)
+    assert any(m.kind == "INBOUND" for m in sink.sent)
 
 
 def test_backfill_replaying_landed_flight_records_landing_and_alerts(store):
@@ -233,7 +258,7 @@ def test_backfill_replaying_landed_flight_records_landing_and_alerts(store):
     assert lnd is not None and lnd["detected_by"] == "telemetry"
     assert haversine_km(lnd["land_lat"], lnd["land_lon"],
                         f.land_lat, f.land_lon) < 1.0
-    assert any("LANDED" in m.title for m in sink.sent)
+    assert any(m.kind == "LANDED" for m in sink.sent)
 
 
 def test_backfill_skipped_when_flight_dropped_meanwhile(store):
@@ -329,7 +354,7 @@ def test_restart_recovery_lands_flight_from_history(store):
     assert lnd is not None and lnd["detected_by"] == "telemetry"
     assert haversine_km(lnd["land_lat"], lnd["land_lon"],
                         f.land_lat, f.land_lon) < 1.0
-    assert any("LANDED" in m.title for m in sink.sent)
+    assert any(m.kind == "LANDED" for m in sink.sent)
     # resolved: the next tick neither re-fetches nor finds anything to expire
     app.tick(now=now + timedelta(seconds=60))
     assert app._backfill.run_pending() == 0
@@ -412,3 +437,30 @@ def test_backfill_moves_flight_to_its_true_launch_day(store):
     assert fl.launch_day.isoformat() == "2026-06-06"
     assert store.get_flight("MIDN1", frames[0].dt.date()) is not None
     assert store.get_flight("MIDN1", frames[k].dt.date()) is None   # ghost gone
+
+
+def test_rebuild_to_true_launch_day_keeps_alert_dedup(store):
+    """An INBOUND sent under the provisional (post-midnight) key must still
+    de-dup after the rebuild moves the flight to its true launch day -
+    otherwise the rebuilt flight's next prediction pushes INBOUND again."""
+    f = simulate_flight(serial="MIDN2", burst_alt=12000,
+                        start=datetime(2026, 6, 6, 23, 40, tzinfo=timezone.utc))
+    frames = [parse_frame(m) for m in f.frames]
+    k = _burst_index(frames) + 5          # first heard already descending
+    assert frames[k].dt.date().isoformat() == "2026-06-07"
+    app, sink = _app(store, f.land_lat, f.land_lon,
+                     lambda s, timeout=None: f.frames[:k + 2])
+    sub = store.list_subscribers()[0]
+    provisional = frames[k].dt.date()
+    # an INBOUND already went out under the provisional key
+    store.record_alert(sub.id, "MIDN2", provisional, AlertType.INBOUND, 1.0,
+                       f.land_lat, f.land_lon, frames[k].dt)
+    app.on_frames(frames[k:k + 3])
+    app._backfill.run_pending()
+    assert app.apply_backfills() == 1
+    true_day = app.tracker.get("MIDN2").launch_day
+    assert true_day.isoformat() == "2026-06-06"
+    assert store.get_alert(sub.id, "MIDN2", true_day, AlertType.INBOUND) is not None
+    assert store.get_alert(sub.id, "MIDN2", provisional, AlertType.INBOUND) is None
+    app.on_frames(frames[k + 3:k + 40])
+    assert not any(m.kind == "INBOUND" for m in sink.sent)

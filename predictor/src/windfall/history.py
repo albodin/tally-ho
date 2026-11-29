@@ -30,9 +30,11 @@ download helpers the live daemon uses.
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import logging
 import math
+import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,13 +44,40 @@ from pathlib import Path
 from typing import Callable
 
 from .geo import BBox
-from .telemetry import coerce_float, parse_datetime
+from .telemetry import SERIAL_RE, coerce_float, parse_datetime
 
 log = logging.getLogger(__name__)
 
 RECOVERED_URL = "https://api.v2.sondehub.org/recovered"
 SERIAL_URL = "https://sondehub-history.s3.amazonaws.com/serial/{serial}.json.gz"
 LIVE_SERIAL_URL = "https://api.v2.sondehub.org/sonde/{serial}"
+
+# Ceiling on any one response body, raw or after gunzip. The biggest real
+# payload - a full 1 Hz flight with every listener's uploader array - is
+# ~100 MB of JSON; this leaves headroom while stopping a decompression bomb
+# (or a runaway body) from taking the whole process's memory.
+MAX_RESPONSE_BYTES = 512 * 1024 * 1024
+
+
+class ResponseTooLarge(ValueError):
+    """A response body (or its decompressed form) exceeded the size cap."""
+
+
+def _read_capped(fh, limit: int | None = None) -> bytes:
+    """Read a file-like to EOF, refusing more than ``limit`` bytes (default
+    :data:`MAX_RESPONSE_BYTES`)."""
+    if limit is None:
+        limit = MAX_RESPONSE_BYTES
+    data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise ResponseTooLarge(f"response body exceeds {limit} bytes")
+    return data
+
+
+def _url_serial(serial: str) -> str:
+    """A serial as one URL path segment: ``safe=""`` encodes ``/`` too, so a
+    hostile serial can't climb to a different endpoint (``../``)."""
+    return urllib.parse.quote(serial, safe="")
 
 
 def fetch_recovered(
@@ -71,7 +100,7 @@ def fetch_recovered(
             params["distance"] = str(int(distance_km * 1000))
     url = RECOVERED_URL + "?" + urllib.parse.urlencode(params)
     with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return json.load(resp)
+        return decode_json_body(_read_capped(resp))
 
 
 def decode_json_body(data: bytes):
@@ -81,17 +110,20 @@ def decode_json_body(data: bytes):
     always, the live endpoint's S3 export since 2026-08) and urllib never
     decompresses; the magic bytes are unambiguous where headers are not."""
     if data[:2] == b"\x1f\x8b":
-        data = gzip.decompress(data)
+        # streamed with a cap, not gzip.decompress: a few MB of gzip can
+        # expand to gigabytes
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+            data = _read_capped(gz)
     return json.loads(data)
 
 
 def fetch_telemetry(serial: str, timeout: float = 60.0) -> list[dict] | None:  # pragma: no cover - network
     """Full frame history for one serial from the S3 archive, or None if the
     archive has no file for it (very recent flights land there with a delay)."""
-    url = SERIAL_URL.format(serial=urllib.parse.quote(serial))
+    url = SERIAL_URL.format(serial=_url_serial(serial))
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            data = resp.read()
+            data = _read_capped(resp)
     except urllib.error.HTTPError as e:
         if e.code in (403, 404):
             return None
@@ -107,10 +139,10 @@ def fetch_live_telemetry(serial: str, timeout: float = 60.0) -> list[dict] | Non
     mid-flight. The endpoint 302s to a generated S3 export; urllib follows the
     redirect. Returns the raw frame dicts (MQTT shape), or None if SondeHub
     doesn't know the serial."""
-    url = LIVE_SERIAL_URL.format(serial=urllib.parse.quote(serial))
+    url = LIVE_SERIAL_URL.format(serial=_url_serial(serial))
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            data = resp.read()
+            data = _read_capped(resp)
     except urllib.error.HTTPError as e:
         if e.code in (403, 404):
             return None
@@ -188,6 +220,13 @@ def download_corpus(
         seen.add(serial)
         if only_recovered and not rec.get("recovered"):
             continue
+        # Recovery reports are user-submitted: the serial becomes a filename,
+        # so it must be a plain serial (no "/", "..", absolute paths) - the
+        # same charset the live parser admits.
+        if not isinstance(serial, str) or not SERIAL_RE.fullmatch(serial):
+            log.warning("skipping recovery report with unusable serial %r",
+                        str(serial)[:64])
+            continue
         path = out / f"{serial}.json"
         if not path.exists():
             frames = telemetry_fn(serial)
@@ -196,7 +235,11 @@ def download_corpus(
                 continue
             if slim:
                 frames = _slim_frames(frames)
-            path.write_text(json.dumps({"recovery": rec, "frames": frames}))
+            # atomic: an interrupted write must not leave a truncated file
+            # that exists() then skips forever
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"recovery": rec, "frames": frames}))
+            os.replace(tmp, path)
             log.info("saved %s (%d frames)", path, len(frames))
         paths.append(path)
         if limit is not None and len(paths) >= limit:
@@ -207,8 +250,6 @@ def download_corpus(
 def slim_corpus(corpus_dir: str | Path) -> tuple[int, int, int]:
     """Rewrite every corpus file with frames stripped to :data:`FRAME_FIELDS`
     (atomic per file). Returns (files rewritten, bytes before, bytes after)."""
-    import os
-
     n = before = after = 0
     for path in corpus_paths(corpus_dir):
         size = path.stat().st_size

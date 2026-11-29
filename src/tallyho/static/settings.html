@@ -5,35 +5,68 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>tally-ho settings</title>
   <link rel="stylesheet" href="/static/theme.css" />
-  <link rel="stylesheet" href="/static/dashboard.css" />
   <link rel="stylesheet" href="/static/settings.css" />
 </head>
 <body>
-  <header>
-    <h1>🎈 tally-ho settings</h1>
-    <a class="btn tiny secondary" href="/">← Dashboard</a>
-    <button id="restart" class="tiny danger" style="margin-left:auto" type="button">Restart app</button>
+  <a class="skip-link" href="#main">Skip to the settings</a>
+  <header class="topbar">
+    <h1><span aria-hidden="true">🎈</span><span class="word"> tally-ho</span></h1>
+    <nav aria-label="Main">
+      <a href="/">Dashboard</a>
+      <a href="/locations">Locations<span class="nav-long"> &amp; alerts</span></a>
+      <a href="/settings" aria-current="page">Settings</a>
+    </nav>
+    <span class="spacer"></span>
+    <button id="restart" class="tiny danger" type="button">Restart app</button>
     <button id="logout" class="tiny secondary" type="button">Sign out</button>
   </header>
 
-  <main>
-    <div id="status" class="notice"></div>
-    <div id="restart-banner" hidden>
-      <span id="restart-banner-text"></span>
-    </div>
-    <p class="muted" id="intro"></p>
+  <div class="settings-app">
+    <nav class="snav" id="snav" aria-label="Settings sections"></nav>
 
-    <div id="sections"></div>
-  </main>
+    <main id="main" tabindex="-1">
+      <div class="stools" role="search">
+        <label class="search"><span class="sr-only">Search settings</span>
+          <input type="search" id="q" placeholder="Search settings…" autocomplete="off" /></label>
+        <label class="tog"><input type="checkbox" id="show-adv"> Show advanced</label>
+        <label class="tog"><input type="checkbox" id="only-changed"> Only changed from default</label>
+        <span class="muted" id="match-count" role="status"></span>
+      </div>
+      <div id="status" class="notice" role="status" aria-live="polite"></div>
+      <div id="restart-banner" role="status" hidden>
+        <span id="restart-banner-text"></span>
+      </div>
+      <p class="muted" id="intro"></p>
+
+      <div id="sections"></div>
+      <p class="empty" id="no-match" hidden>No settings match. <button type="button" class="tiny secondary" id="clear-q">Clear filters</button></p>
+
+      <section id="account" aria-labelledby="account-h">
+        <h2 id="account-h">Account</h2>
+        <p class="section-help">Change the dashboard password. Every other signed-in
+          browser is signed out; this one stays signed in.</p>
+        <form id="pw-form" autocomplete="off">
+          <div id="pw-msg" class="notice" role="alert"></div>
+          <label>Current password
+            <input id="pw-current" type="password" autocomplete="current-password" required /></label>
+          <label>New password <span class="muted">(at least 8 characters)</span>
+            <input id="pw-new" type="password" autocomplete="new-password" minlength="8" required /></label>
+          <label>Confirm new password
+            <input id="pw-confirm" type="password" autocomplete="new-password" minlength="8" required /></label>
+          <div class="form-actions"><button id="pw-go" type="submit">Change password</button></div>
+        </form>
+      </section>
+    </main>
+  </div>
 
   <div class="savebar" id="savebar" hidden>
-    <span class="muted" id="dirty-count"></span>
+    <span id="dirty-count" role="status"></span>
     <button id="revert" class="tiny secondary" type="button">Revert</button>
     <button id="save" type="button">Save changes</button>
   </div>
 
   <div id="restart-overlay" hidden>
-    <div class="card-like">
+    <div class="card-like" role="alertdialog" aria-labelledby="overlay-title" aria-describedby="overlay-text">
       <h2 id="overlay-title">Restarting…</h2>
       <p class="muted" id="overlay-text">Waiting for the server to come back.</p>
     </div>

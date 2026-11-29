@@ -262,3 +262,48 @@ def test_fetch_gfs_command(tmp_path, capsys, monkeypatch):
     rc = main(["--config", _cfg(tmp_path, db), "fetch-gfs",
                "--dir", str(tmp_path / "nothing")])
     assert rc == 2
+
+
+def test_token_set_binds_a_server(tmp_path, capsys, monkeypatch):
+    import io
+
+    from tallyho.store import Store
+
+    db = tmp_path / "t.db"
+    monkeypatch.setattr("sys.stdin", io.StringIO("tk_x\n"))
+    assert main(["--config", _cfg(tmp_path, db), "token", "set", "home",
+                 "--server", "https://push.example.com/"]) == 0
+    assert "for https://push.example.com" in capsys.readouterr().out
+    s = Store(db)
+    assert s.get_ntfy_token("home")["server"] == "https://push.example.com"
+    s.close()
+    monkeypatch.setattr("sys.stdin", io.StringIO("tk_y\n"))
+    assert main(["--config", _cfg(tmp_path, db), "token", "set", "bad",
+                 "--server", "file:///etc"]) == 2
+
+
+def test_passwd_resets_password_and_signs_out(tmp_path, capsys, monkeypatch):
+    import io
+    from datetime import datetime, timedelta, timezone
+
+    from tallyho.auth import hash_password, verify_password
+    from tallyho.store import Store
+
+    db = tmp_path / "t.db"
+    cfg = _cfg(tmp_path, db)
+    assert main(["--config", cfg, "passwd"]) == 2               # no account yet
+    s = Store(db)
+    s.add_user("admin", hash_password("old-password"))
+    s.create_session("sid1", "admin", datetime.now(timezone.utc) + timedelta(days=1))
+    s.close()
+    monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
+    assert main(["--config", cfg, "passwd"]) == 2
+    monkeypatch.setattr("sys.stdin", io.StringIO("brand-new-password\n"))
+    assert main(["--config", cfg, "passwd", "ghost"]) == 2
+    monkeypatch.setattr("sys.stdin", io.StringIO("brand-new-password\n"))
+    assert main(["--config", cfg, "passwd"]) == 0
+    assert "signed out 1 session" in capsys.readouterr().out
+    s = Store(db)
+    assert verify_password("brand-new-password", s.get_user_hash("admin"))
+    assert s.get_session("sid1") is None
+    s.close()

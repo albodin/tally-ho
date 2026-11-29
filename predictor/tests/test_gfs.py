@@ -1005,3 +1005,136 @@ def test_prune_grib_cache_is_product_scoped(tmp_path):
     # unscoped prune still sweeps everything (the HRRR/legacy path)
     assert prune_grib_cache(tmp_path, keep_hours=48.0, now=now) == 1
     assert not old_fine.exists()
+
+
+def test_download_gfs_cycle_stops_early_without_pruning(tmp_path, monkeypatch):
+    """should_stop() cancels the queued forecast hours: a shutdown must not
+    wait out a whole 100-file outlook cycle, and a partial cycle must never
+    trigger the prune of older complete ones."""
+    import sys
+    import threading as th
+    import types
+    from pathlib import Path
+
+    from windfall import gfs
+    from windfall.geo import BBox
+
+    started = []
+    stop = th.Event()
+
+    class FakeHerbie:
+        def __init__(self, date, model=None, product=None, fxx=0, save_dir=None,
+                     priority=None):
+            self.fxx, self.save_dir = fxx, save_dir
+            self.grib = self.idx = "https://example/found"
+
+        def download(self, levels, overwrite=False):
+            started.append(self.fxx)
+            stop.set()                       # shutdown requested mid-pass
+            p = Path(self.save_dir) / f"f{self.fxx:03d}.grib2"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+            return p
+
+    class FakeLatest:                        # latest mode: the mode that prunes
+        def __init__(self, **kw):
+            self.date = datetime(2026, 6, 7, 0, 0)
+
+    fake = types.ModuleType("herbie")
+    fake.Herbie = FakeHerbie
+    fake.HerbieLatest = FakeLatest
+    monkeypatch.setitem(sys.modules, "herbie", fake)
+    pruned = []
+    monkeypatch.setattr(gfs, "prune_grib_cache", lambda *a, **k: pruned.append(a))
+    monkeypatch.setattr(gfs, "prune_staging", lambda *a, **k: pruned.append(a))
+
+    out = gfs.download_gfs_cycle(
+        Config(), BBox(44, 6, 46, 8), fxx=list(range(0, 120, 3)),
+        dest=tmp_path, workers=1, should_stop=stop.is_set)
+    assert len(started) == 1 and len(out) == 1
+    assert pruned == []
+    # control: the same pass without a stop request does prune
+    stop.clear()
+    started.clear()
+    out = gfs.download_gfs_cycle(
+        Config(), BBox(44, 6, 46, 8), fxx=[0, 3], dest=tmp_path, workers=1,
+        should_stop=lambda: False)
+    assert len(out) == 2 and pruned
+
+
+def test_select_bracketing_warns_once_when_past_horizon(caplog):
+    from datetime import timedelta
+
+    from windfall import gfs
+    from windfall.gfs import GribFileInfo, select_bracketing
+
+    gfs._stale_warned.clear()
+    infos = [GribFileInfo(path=f"f{h}", cycle=T0, fxx=h) for h in (0, 3, 6)]
+    with caplog.at_level("WARNING", logger="windfall.gfs"):
+        select_bracketing(infos, T0 + timedelta(hours=6, minutes=30))   # in grace
+        assert not caplog.records
+        for _ in range(3):
+            lo, hi = select_bracketing(infos, T0 + timedelta(hours=12))
+    assert hi.fxx == 6
+    assert sum("winds held constant" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_preburst_not_published_when_ascent_cannot_reach_burst():
+    """On the pad, GPS noise reads as a few tenths of a m/s of climb: the
+    ascent would run out its 6 h budget mid-climb and that stop point used to
+    be published as 'the burst'. No estimate instead - and a real ascent
+    rate still gets one."""
+    from windfall.integrator import ascent_reaches_burst
+
+    cfg = Config()
+    cfg.ensemble.n_members_preburst = 8
+    assert not ascent_reaches_burst(100.0, 33_000.0, 0.3, cfg.integrator)
+    assert ascent_reaches_burst(100.0, 33_000.0, 5.0, cfg.integrator)
+    predictor = Predictor(cfg, gfs_source=StaticGFSSource(_gfs_profile()))
+    pad = _ascending_flight("PAD1", alt=100.0, profile_top=100.0, vrate=0.3)
+    assert predictor.predict_preburst(pad) is None
+    flying = _ascending_flight("PAD2", alt=100.0, profile_top=100.0, vrate=5.0)
+    assert predictor.predict_preburst(flying) is not None
+
+
+def test_assemble_cube_presort_is_bit_identical_to_sorting_after():
+    """assemble_cube writes levels/axes straight into sorted order (one cube
+    less at the decode peak); the result must equal the old assemble-then-
+    from_grid-sort path exactly - flipped lats AND lons, shuffled levels, a
+    level missing from gh (ISA-filled) and full temperature."""
+    import numpy as np
+
+    from windfall.gfs import (VarGrid, WindCube, assemble_cube,
+                              pressure_to_altitude)
+
+    rng = np.random.default_rng(7)
+    levels = np.array([500.0, 850.0, 250.0, 700.0, 100.0])   # shuffled
+    lats = np.array([46.0, 45.5, 45.0, 44.5])                 # descending
+    lons = np.array([8.0, 7.5, 7.0])                          # descending
+    shape = (levels.size, lats.size, lons.size)
+    std_h = np.array([pressure_to_altitude(p * 100.0) for p in levels])
+    gh_vals = std_h[:, None, None] + rng.normal(0, 30, shape)
+
+    def grid(vals, lv=levels):
+        return VarGrid(lats=lats, lons=lons, levels_hpa=lv, vals=vals)
+
+    u, v = grid(rng.normal(10, 5, shape)), grid(rng.normal(0, 5, shape))
+    keep = [0, 1, 2, 4]                                       # 700 hPa: no gh
+    gh = grid(gh_vals[keep], levels[keep])
+    t = grid(rng.normal(250, 10, shape))
+    got = assemble_cube(T0, u, v, gh, t)
+
+    # the pre-change algorithm, inline
+    gh_by, t_by, v_by = gh.by_level(), t.by_level(), v.by_level()
+    hh, uu, vv, tt = (np.empty(shape) for _ in range(4))
+    pp = np.empty(levels.size)
+    for i, lvl in enumerate(levels):
+        lv = round(float(lvl), 3)
+        pp[i] = lv * 100.0
+        uu[i], vv[i], tt[i] = u.vals[i], v_by[lv], t_by[lv]
+        hh[i] = gh_by[lv] if lv in gh_by else pressure_to_altitude(lv * 100.0)
+    want = WindCube.from_grid(valid_time=T0, lats=lats, lons=lons, heights=hh,
+                              u=uu, v=vv, temp_k=tt, pressure_pa=pp)
+    for name in ("lats", "lons", "heights", "u", "v", "temp_k", "pressure_pa"):
+        assert np.array_equal(getattr(got, name), getattr(want, name)), name
+    assert got.u.flags["C_CONTIGUOUS"]

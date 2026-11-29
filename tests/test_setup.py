@@ -71,11 +71,14 @@ fastapi = pytest.importorskip("fastapi")
 pytest.importorskip("httpx2")
 from fastapi.testclient import TestClient  # noqa: E402
 
+from tallyho.auth import SESSION_COOKIE  # noqa: E402
 from tallyho.setup import create_setup_app  # noqa: E402
+
+CODE = "ABCD-EFGH-JKMN"
 
 
 def _payload(**over):
-    body = {"username": "admin", "password": "hunter2hunter2",
+    body = {"setup_code": CODE, "username": "admin", "password": "hunter2hunter2",
             "gfs_enabled": True, "hrrr_enabled": False,
             "dem_enabled": True, "gfs_keep_hours": 48.0}
     body.update(over)
@@ -88,7 +91,7 @@ def wizard(tmp_path):
     seed_config(path)
     store = Store(":memory:")
     completed = []
-    app = create_setup_app(Config(), store, path,
+    app = create_setup_app(Config(), store, path, setup_code=CODE,
                            on_complete=lambda: completed.append(True))
     c = TestClient(app)
     c.store, c.config_path, c.completed = store, path, completed
@@ -129,8 +132,52 @@ def test_wizard_completes_setup(wizard):
     cfg = load_config(wizard.config_path)
     assert cfg.gfs.enabled is True and cfg.gfs.keep_hours == 48.0
     assert cfg.hrrr.enabled is True and cfg.dem.enabled is True
-    # the wizard signed the browser in for the handover to the dashboard
-    assert wizard.cookies.get("session")
+    # the wizard signed the browser in for the handover to the dashboard -
+    # with a real server-side session the main app honors
+    from tallyho.web import create_app
+
+    app = TestClient(create_app(Config(), wizard.store))
+    app.cookies.set(SESSION_COOKIE, wizard.cookies.get(SESSION_COOKIE))
+    assert app.get("/api/flights").status_code == 200
+
+
+def test_wizard_requires_the_setup_code(wizard):
+    """Whoever reaches the wizard first can't claim the admin account without
+    the code from the server log."""
+    for bad in ("WRONG-CODE-0000", ""):
+        r = wizard.post("/api/setup", json=_payload(setup_code=bad))
+        assert r.status_code in (403, 422), bad
+    assert wizard.store.count_users() == 0
+    # case/spacing-insensitive, like the frontend sends it
+    r = wizard.post("/api/setup", json=_payload(setup_code=" abcd efgh jkmn "))
+    assert r.status_code == 200
+
+
+def test_wizard_throttles_code_guessing(wizard):
+    for _ in range(5):
+        wizard.post("/api/setup", json=_payload(setup_code="WRONG-CODE-0000"))
+    r = wizard.post("/api/setup", json=_payload())
+    assert r.status_code == 429
+
+
+def test_wizard_logs_a_generated_code(tmp_path, caplog):
+    path = tmp_path / "config.toml"
+    seed_config(path)
+    store = Store(":memory:")
+    with caplog.at_level("WARNING"):
+        app = create_setup_app(Config(), store, path)
+    line = next(r.getMessage() for r in caplog.records if "setup code" in r.getMessage())
+    code = line.split("setup code: ")[1].split()[0]
+    r = TestClient(app).post("/api/setup", json=_payload(setup_code=code))
+    assert r.status_code == 200
+    store.close()
+
+
+def test_wizard_has_security_headers(wizard):
+    r = wizard.get("/")
+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+    r = wizard.post("/api/setup", json=_payload(), headers={"Origin": "http://evil.example"})
+    assert r.status_code == 403
 
 
 def test_wizard_refuses_second_run(wizard):

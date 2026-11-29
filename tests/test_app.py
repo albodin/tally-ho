@@ -50,8 +50,8 @@ def test_end_to_end_inbound_and_landed(store):
     app.on_frames(frames)
 
     titles = [m.title for m in sink.sent]
-    assert any("inbound" in t.lower() for t in titles), titles
-    assert any("LANDED" in t for t in titles), titles
+    assert any(m.kind == "INBOUND" for m in sink.sent), titles
+    assert any(m.kind == "LANDED" for m in sink.sent), titles
 
     # predictions were persisted
     pred = store.latest_prediction("E2E1", frames[-1].dt.date())
@@ -166,7 +166,7 @@ def test_inbound_only_once_across_many_frames(store):
     f = simulate_flight(serial="ONCE1", burst_alt=26000)
     app, sink = _app_with_sub(store, f.land_lat, f.land_lon, radius=50.0)
     app.on_frames([parse_frame(m) for m in f.frames])
-    inbound = [m for m in sink.sent if "inbound" in m.title.lower()]
+    inbound = [m for m in sink.sent if m.kind == "INBOUND"]
     assert len(inbound) == 1   # de-duped despite hundreds of descent predictions
 
 
@@ -355,7 +355,7 @@ def test_timeout_landing_retracted_when_sonde_still_falling(store):
     app.tick(now=fr.dt + timedelta(seconds=app.cfg.tracker.landed_timeout_seconds + 60))
     lnd = store.get_landing("RELAND1", day)
     assert lnd is not None and lnd["detected_by"] == "timeout"
-    assert sum("LANDED" in m.title for m in sink.sent) == 1
+    assert sum(m.kind == "LANDED" for m in sink.sent) == 1
 
     # reception returns: the sonde is still falling - feed the real descent tail
     app.on_frames(frames[i + 1:])
@@ -363,7 +363,7 @@ def test_timeout_landing_retracted_when_sonde_still_falling(store):
     assert lnd2 is not None and lnd2["detected_by"] == "telemetry"
     assert lnd2["land_alt"] < lnd["land_alt"]
     # the stale LANDED alert row was retracted, so the corrected one re-sent
-    assert sum("LANDED" in m.title for m in sink.sent) == 2
+    assert sum(m.kind == "LANDED" for m in sink.sent) == 2
 
 
 def test_timeout_landing_refined_by_late_ground_pings(store):
@@ -416,7 +416,7 @@ def test_timeout_landing_refined_by_late_ground_pings(store):
 
     # still the same LANDED flight (no ghost, no resume), and no extra alert
     assert app.tracker.get("REFINE1").state == FlightState.LANDED
-    assert sum("LANDED" in m.title for m in sink.sent) == 1
+    assert sum(m.kind == "LANDED" for m in sink.sent) == 1
 
 
 def test_predict_active_predicts_ascending_sonde(store):
@@ -591,8 +591,8 @@ def test_predict_worker_queued_pipeline_matches_sync(store):
 
     assert store.latest_prediction("WRKQ", frames[-1].dt.date()) is not None
     titles = [m.title for m in sink.sent]
-    assert any("inbound" in t.lower() for t in titles), titles
-    assert any("LANDED" in t for t in titles), titles
+    assert any(m.kind == "INBOUND" for m in sink.sent), titles
+    assert any(m.kind == "LANDED" for m in sink.sent), titles
 
 
 def test_predict_worker_stale_result_for_landed_flight_dropped(store):
@@ -607,8 +607,8 @@ def test_predict_worker_stale_result_for_landed_flight_dropped(store):
     app._predict.run_pending()
     assert app.apply_predictions() == 0
     assert store.predictions_for("WRKS", frames[-1].dt.date()) == []
-    assert not any("inbound" in m.title.lower() for m in sink.sent)
-    assert any("LANDED" in m.title for m in sink.sent)   # landing unaffected
+    assert not any(m.kind == "INBOUND" for m in sink.sent)
+    assert any(m.kind == "LANDED" for m in sink.sent)   # landing unaffected
 
 
 def test_predict_worker_thread_computes_and_stops(store):
@@ -820,3 +820,148 @@ def test_tracked_serials_snapshot_follows_tracker(store):
     app.tick(now=frames[-1].dt
              + timedelta(seconds=app.cfg.tracker.stale_flight_seconds + 1))
     assert "SNAP1" not in app._tracked_serials
+
+
+# ---- robustness: one bad frame, retention, stream clock, heartbeat ----------
+def test_one_failing_frame_does_not_stop_the_batch(store, monkeypatch, caplog):
+    """An exception while processing one frame (a bug, a corrupt DEM tile, a
+    store error) costs that frame - unguarded it unwound run() and crash-looped
+    the restarted container on the same flight."""
+    import logging
+
+    f = simulate_flight(serial="ISO1", burst_alt=20000)
+    app, _ = _app_with_sub(store, f.land_lat, f.land_lon)
+    frames = [parse_frame(m) for m in f.frames]
+    real = app.process_frame
+    bad_t = frames[5].t
+
+    def flaky(frame):
+        if frame.t == bad_t:
+            raise RuntimeError("corrupt tile")
+        return real(frame)
+
+    monkeypatch.setattr(app, "process_frame", flaky)
+    with caplog.at_level(logging.ERROR):
+        app.on_frames(frames[:50])
+    assert app.tracker.get("ISO1").last_seen == frames[49].dt
+    assert any("frame processing failed" in r.getMessage() for r in caplog.records)
+
+
+def test_retention_prunes_old_flights_at_most_hourly(store):
+    from tallyho.models import Prediction, PredictionSource
+
+    app, _ = _app_with_sub(store, 45.0, 7.0)
+    old = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    store.upsert_flight({"serial": "OLD", "launch_day": "2026-01-01",
+                         "state": "LANDED", "last_seen": old.isoformat()})
+    store.save_prediction(Prediction(
+        serial="OLD", launch_day=date(2026, 1, 1), predicted_at=old, land_lat=45.0,
+        land_lon=7.0, land_eta=old, source=PredictionSource.MEASURED,
+        uncertainty_radius_km=1.0))
+    now = old + timedelta(days=100)
+    assert app.apply_retention(now) == 0                 # 0 days = keep forever
+    app.cfg.history_retention_days = 30
+    assert app.apply_retention(now) == 1
+    assert store.predictions_for("OLD", date(2026, 1, 1)) == []
+    assert store.get_flight("OLD", date(2026, 1, 1)) is not None
+    assert app.apply_retention(now) == 0                 # not again within the hour
+
+
+def test_stream_clock_is_median_last_seen_capped_at_now(store):
+    app, _ = _app_with_sub(store, 45.0, 7.0)
+    assert app._stream_clock() is None
+    f = simulate_flight(serial="CLK1", burst_alt=20000)
+    frames = [parse_frame(m) for m in f.frames]
+    app.on_frames(frames[:30])
+    assert app._stream_clock() == frames[29].dt          # one flight: its own time
+
+
+def test_heartbeat_write_is_atomic(store, tmp_path):
+    cfg = fast_ensemble_cfg()
+    cfg.health_file = str(tmp_path / "hb" / "heartbeat")
+    app = App(cfg, store=store, sink=FakeNtfySink())
+    app.last_frame_at = datetime.now(timezone.utc)
+    app.write_heartbeat()
+    assert heartbeat_age(cfg) is not None and heartbeat_age(cfg) < 5
+    assert sorted(p.name for p in (tmp_path / "hb").iterdir()) == ["heartbeat"]
+
+
+def test_default_sink_is_inline_until_run_starts_it(store):
+    from tallyho.notify import QueuedNtfySink
+
+    app = App(fast_ensemble_cfg(), store=store)
+    assert isinstance(app._sender, QueuedNtfySink)
+    assert app._sender._thread is None                   # tests/replay: synchronous
+
+
+def test_broken_process_pool_is_replaced(monkeypatch):
+    """A pool worker killed (OOM) breaks a ProcessPoolExecutor for good; the
+    worker must swap in a fresh pool instead of failing every prediction."""
+    from concurrent.futures.process import BrokenProcessPool
+    from types import SimpleNamespace
+
+    from tallyho.predict_worker import PredictWorker
+
+    class Broken:
+        down = False
+
+        def submit(self, *a, **k):
+            raise BrokenProcessPool("a worker died")
+
+        def shutdown(self, **k):
+            self.down = True
+
+    w = PredictWorker(lambda snap, now=None: None)
+    broken = Broken()
+    w._executor, w._pool_args = broken, (1, None)
+    fresh = object()
+    monkeypatch.setattr(w, "_new_executor", lambda: fresh)
+    snap = SimpleNamespace(profile=SimpleNamespace(gfs_fill=None), serial="S")
+    with pytest.raises(RuntimeError):
+        w._compute(snap, None)
+    assert w._executor is fresh and broken.down and w.pool_rebuilds == 1
+    w._replace_broken(broken)          # a second dispatcher seeing the old pool: no-op
+    assert w.pool_rebuilds == 1
+
+
+# ---- AIRBORNE: an outlook launch a location was warned about goes up ---------
+
+def _warned_outlook(store, sub_id, launch, site=(45.0, 7.0), name="Testville"):
+    """The OUTLOOK alert row a digest leaves behind for one launch."""
+    from tallyho.outlook import outlook_serial
+    store.record_alert(sub_id, outlook_serial("94120", launch), launch.date(),
+                       AlertType.OUTLOOK, 20.0, 45.1, 7.1, launch, delivery="sent",
+                       detail={"site_id": "94120", "site_name": name,
+                               "site_lat": site[0], "site_lon": site[1],
+                               "launch_time": launch.isoformat(), "p": 0.6})
+
+
+@pytest.mark.parametrize("with_gfs", [True, False])
+def test_airborne_alert_once_when_the_warned_launch_goes_up(store, with_gfs):
+    """First heard on the pad at the outlook site within the launch window:
+    one AIRBORNE push (via the first pre-burst prediction, or - without
+    one - the 10-minute fallback), on the flight's sequence id."""
+    f = simulate_flight(serial="AIR1", burst_alt=28000)
+    app, sink = _app_with_sub(store, f.land_lat, f.land_lon, radius=40.0,
+                              gfs_source=_static_gfs() if with_gfs else None)
+    sub = store.list_subscribers()[0]
+    frames = [parse_frame(m) for m in f.frames]
+    _warned_outlook(store, sub.id, frames[0].dt + timedelta(minutes=20))
+    app.on_frames(frames)
+    air = [m for m in sink.sent if m.kind == "AIRBORNE"]
+    assert len(air) == 1, [m.title for m in sink.sent]
+    assert air[0].title == "Testville launch is up · forecast gave 60% near alice"
+    later = [m for m in sink.sent if m.kind in ("INBOUND", "LANDED")]
+    assert later and all(m.sequence_id == air[0].sequence_id for m in later)
+
+
+def test_no_airborne_without_a_matching_outlook_alert(store):
+    f = simulate_flight(serial="AIR2", burst_alt=28000)
+    app, sink = _app_with_sub(store, f.land_lat, f.land_lon, radius=40.0,
+                              gfs_source=_static_gfs())
+    sub = store.list_subscribers()[0]
+    frames = [parse_frame(m) for m in f.frames]
+    # warned about a launch from a site 80 km away
+    _warned_outlook(store, sub.id, frames[0].dt, site=(45.7, 7.0))
+    app.on_frames(frames)
+    assert not any(m.kind == "AIRBORNE" for m in sink.sent)

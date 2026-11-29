@@ -17,8 +17,21 @@ services:
       TALLYHO_LOG_LEVEL: INFO
       PUID: ${PUID:-10001}
       PGID: ${PGID:-10001}
+    # Image filesystem is immutable at runtime; only the mounts above and /tmp
+    # (herbie's HOME) are writable.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    # Only what the root entrypoint needs to chown the mounts and drop to
+    # PUID:PGID; the app itself runs with no capabilities.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_READ_SEARCH, SETUID, SETGID]
     ports:
-      - "${TALLYHO_PORT:-8080}:8080"
+      # Docker publishes past host firewalls (ufw/firewalld). Set TALLYHO_BIND=127.0.0.1
+      # when a reverse proxy on this host fronts the dashboard.
+      - "${TALLYHO_BIND:-0.0.0.0}:${TALLYHO_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "tallyho", "health"]
       interval: 30s

@@ -158,6 +158,23 @@ def integrate_descent(
                    measured_fraction=0.0, ok=False, reason="max iterations/time")
 
 
+_MIN_ASCENT_RATE = 0.1   # m/s floor integrate_ascent applies to the climb
+
+
+def ascent_reaches_burst(alt: float, burst_alt: float, ascent_rate: float,
+                         cfg: IntegratorConfig) -> bool:
+    """Whether :func:`integrate_ascent` can climb from ``alt`` to ``burst_alt``
+    inside its step/time budget. When it can't, it stops mid-climb and returns
+    *that* point as "the burst" - a silent junk answer - so callers check this
+    first. In practice it is the pad case: a sonde not yet released reports a
+    few tenths of a m/s of GPS noise as its ascent rate, which would take days
+    to reach burst."""
+    rate = max(_MIN_ASCENT_RATE, ascent_rate)
+    need_s = max(0.0, burst_alt - alt) / rate
+    return (need_s <= cfg.max_sim_seconds
+            and need_s / cfg.dt_seconds <= cfg.max_iterations)
+
+
 def integrate_ascent(
     *,
     lat: float,
@@ -179,12 +196,16 @@ def integrate_ascent(
 
     When ``path_out`` is given, ``(lat, lon, alt)`` samples of the rising leg are
     appended into it (down-sampled to ≲ ``path_max_points``) so the caller can
-    prepend the climb to the descent path for the map."""
+    prepend the climb to the descent path for the map.
+
+    Budget-limited (``cfg.max_sim_seconds``/``max_iterations``): a climb too
+    slow to finish returns wherever it got to - check
+    :func:`ascent_reaches_burst` before trusting the result as a burst point."""
     phi = math.radians(lat)
     lam = math.radians(lon)
     dt = cfg.dt_seconds
     sim_t = 0.0
-    ascent_rate = max(0.1, ascent_rate)
+    ascent_rate = max(_MIN_ASCENT_RATE, ascent_rate)
     if path_out is not None:
         path_out.append((lat, lon, alt))
     stride = 1

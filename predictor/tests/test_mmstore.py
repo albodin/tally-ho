@@ -257,6 +257,11 @@ def test_prune_removes_cube_sidecars_and_orphans(tmp_path):
     stale_tmp = fresh / (new_grib.name + ".cube.tmp99999")
     stale_tmp.mkdir()
     (stale_tmp / "fields.npy").write_bytes(b"partial")
+    two_h_ago = __import__("time").time() - 7200
+    os.utime(stale_tmp, (two_h_ago, two_h_ago))
+    # ...while one minutes old is another process's save in flight
+    live_tmp = fresh / (new_grib.name + ".cube.tmp88888")
+    live_tmp.mkdir()
 
     now = datetime(2026, 6, 10, 20, 0, tzinfo=timezone.utc)
     assert prune_grib_cache(tmp_path, keep_hours=48.0, now=now) == 1
@@ -265,6 +270,7 @@ def test_prune_removes_cube_sidecars_and_orphans(tmp_path):
     assert not (day_old / (old_grib.name + ".cube.lock")).exists()
     assert not orphan.exists()
     assert not stale_tmp.exists()
+    assert live_tmp.exists()
     assert new_grib.exists()
     assert cube_store_dir(new_grib).exists()    # live sidecar kept
 
@@ -297,3 +303,76 @@ def test_split_worker_budgets_is_a_deep_copy():
     assert out.gfs is not cfg.gfs and out.dem is not cfg.dem
     out.gfs.cube_cache_mb = 1.0
     assert cfg.gfs.cube_cache_mb == before
+
+
+# ---- failure handling ----------------------------------------------------------
+
+def test_locked_degrades_when_flock_fails(tmp_path, monkeypatch, caplog):
+    """ENOLCK (NFS without a lock daemon) must not fail the decode the lock
+    only dedups - the body runs unlocked, with one warning."""
+    import errno
+    import fcntl
+
+    def no_lock(fd, op):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_lock)
+    monkeypatch.setattr(mmstore, "_lock_warned", False)
+    ran = []
+    with caplog.at_level("WARNING", logger="windfall.mmstore"):
+        for _ in range(2):
+            with mmstore.locked(tmp_path / "x.lock"):
+                ran.append(True)
+    assert ran == [True, True]
+    assert sum("flock unavailable" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_cache_load_failure_is_retried_after_ttl():
+    """A load that RAISED is no verdict on the file: the absent mark lapses
+    and the next lookup retries - a None return stays remembered."""
+    host = _Host(budget=float("inf"))
+    calls = {"boom": 0, "none": 0}
+
+    def boom():
+        calls["boom"] += 1
+        raise MemoryError("transient")
+
+    def none():
+        calls["none"] += 1
+        return None
+
+    assert host._cached_cube(("b",), boom) is None
+    assert host._cached_cube(("b",), boom) is None     # within the retry window
+    assert calls["boom"] == 1
+    host._absent[("b",)] -= host._ABSENT_RETRY_S + 1   # window lapses
+    cube = _cube()
+    assert host._cached_cube(("b",), lambda: cube) is cube
+
+    assert host._cached_cube(("n",), none) is None
+    host._absent  # permanent mark: no retry-at time
+    assert host._absent[("n",)] is None
+    assert host._cached_cube(("n",), none) is None
+    assert calls["none"] == 1
+
+
+def test_cache_hard_limit_evicts_even_active_cubes():
+    """Hosts keyed per flight area (HRRR) cap the resident set outright: the
+    hold window must not let dozens of in-use pairs grow it without bound."""
+
+    class Capped(_Host):
+        def _cube_hard_limit_bytes(self):
+            return 2.5 * _cube().nbytes
+
+    host = Capped(budget=0.0)
+    for k in "abcde":
+        host._cached_cube((k,), lambda: _cube())
+    assert host._cube_bytes <= 2.5 * _cube().nbytes + _cube().nbytes
+    assert len(host._cubes) <= 3
+    assert ("e",) in host._cubes            # the newest always lands
+
+
+def test_split_worker_budgets_divides_hrrr_budget():
+    cfg = Config()
+    cfg.hrrr.cube_cache_mb = 1024.0
+    assert split_worker_budgets(cfg, 4).hrrr.cube_cache_mb == 256.0
+    assert split_worker_budgets(cfg, 32).hrrr.cube_cache_mb == 128.0

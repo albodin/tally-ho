@@ -37,3 +37,17 @@ def test_measured_density_rejects_nonphysical():
     assert measured_density(0, 15) is None
     assert measured_density(1000, -300) is None  # T below 0 K
     assert measured_density(None, 15) is None
+
+
+def test_measured_density_rejects_implausible_vs_isa():
+    from windfall.atmosphere import isa_density, measured_density
+
+    # a sane 5 km sample: ~540 hPa, -18 C
+    rho = measured_density(540.0, -18.0, alt_m=5000.0)
+    assert rho is not None and 0.5 < rho / isa_density(5000.0) < 2.0
+    # a stuck pressure cell still reading surface pressure at 25 km
+    assert measured_density(1013.0, -50.0, alt_m=25_000.0) is None
+    # Pa where hPa is expected (100x)
+    assert measured_density(54_000.0, -18.0, alt_m=5000.0) is None
+    # without an altitude there is nothing to compare against
+    assert measured_density(1013.0, -50.0) is not None

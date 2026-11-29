@@ -140,3 +140,68 @@ def test_frame_dedup_key_fallback_to_datetime():
     assert f.frame is None
     assert f.dedup_key[0] == "S123"
     assert isinstance(f.dedup_key[1], str)
+
+
+# ---- hostile / corrupt input (the stream is untrusted) ----------------------
+
+def test_coerce_float_huge_int_is_none():
+    # a 400-digit JSON integer: float() raises OverflowError, not ValueError
+    assert coerce_float(10 ** 400) is None
+    assert coerce_float("1" + "0" * 400) is None   # string form overflows to inf
+
+
+@pytest.mark.parametrize("value", [
+    "0001-01-01T00:00:00+01:00",      # astimezone underflows year 1
+    "9999-12-31T23:59:59-01:00",      # ... and overflows year 9999
+])
+def test_parse_datetime_overflow_is_none(value):
+    assert parse_datetime(value) is None
+
+
+@pytest.mark.parametrize("msg", [
+    ["not", "a", "dict"],
+    "string",
+    None,
+    _good_msg(datetime="0001-01-01T00:00:00+01:00"),
+    _good_msg(alt=10 ** 400),
+    _good_msg(lat=10 ** 400),
+])
+def test_try_parse_frame_never_raises(msg):
+    assert try_parse_frame(msg) is None
+
+
+@pytest.mark.parametrize("serial", [
+    "X; view, Claim, https://evil.example",   # ntfy Actions injection
+    "../../etc/passwd",                        # path traversal
+    "S12 34",                                  # whitespace
+    "S123\r\nX: 1",                            # header injection
+    "SÜ123",                                   # non-ASCII
+    "S" * 49,                                  # too long
+])
+def test_parse_frame_rejects_unsafe_serials(serial):
+    with pytest.raises(FrameError):
+        parse_frame(_good_msg(serial=serial))
+
+
+@pytest.mark.parametrize("serial", ["S1234567", "D21012345", "IMET54-55067143",
+                                    "MRZ-5667-39155", "M10_1.2"])
+def test_parse_frame_accepts_real_serial_shapes(serial):
+    assert parse_frame(_good_msg(serial=serial)).serial == serial
+
+
+@pytest.mark.parametrize("alt", [-501, 60_001, 1e9])
+def test_parse_frame_rejects_implausible_altitude(alt):
+    with pytest.raises(FrameError):
+        parse_frame(_good_msg(alt=alt))
+
+
+def test_parse_frame_rejects_lon_out_of_range():
+    with pytest.raises(FrameError):
+        parse_frame(_good_msg(lon=720.0))
+
+
+def test_type_label_sanitised():
+    f = parse_frame(_good_msg(type="RS41\r\nInjected: 1", subtype="x" * 100))
+    assert f.type == "RS41Injected: 1"
+    assert f.subtype == "x" * 32
+    assert parse_frame(_good_msg(type="\x00\x01")).type is None

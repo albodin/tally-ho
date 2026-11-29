@@ -1,5 +1,6 @@
 # tally-ho monolith: ingest + tracker + predictor + notifier.
-FROM python:3.14-slim AS base
+# Pinned by digest (multi-arch index) for reproducible builds; Dependabot bumps it.
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS base
 
 # System libs for rasterio (DEM) and cfgrib/eccodes (reading GFS GRIB).
 # rasterio ships GDAL in its manylinux wheel, but that GDAL still dlopen()s a few
@@ -15,14 +16,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
+# Third-party deps (incl. setuptools/wheel for the local builds below) from the
+# hash-pinned lock: every artifact is verified, nothing floats. Regenerate with
+# the command at the top of requirements/docker.txt.
+COPY requirements/docker.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
+
 COPY pyproject.toml README.md ./
 COPY predictor ./predictor
 COPY src ./src
 
-# Install the standalone prediction engine (windfall) and the service on top,
-# with the live-ingest, DEM, GFS-read and web-UI extras. Listing both lets pip
-# resolve tally-ho's `windfall` dependency to the local package.
-RUN pip install --no-cache-dir "./predictor[dem,gfs]" ".[ingest,dem,gfs,api]"
+# The two local packages, with no dependency resolution: `windfall` and
+# `tallyho` are also (unrelated) package names on PyPI, so nothing may be
+# fetched by name here. `pip check` fails the build if the lock is incomplete.
+RUN pip install --no-cache-dir --no-deps --no-build-isolation ./predictor . \
+    && pip check
 
 # Default runtime user. The container starts as root; the entrypoint fixes
 # bind-mount ownership and drops to PUID:PGID (default 10001). A compose

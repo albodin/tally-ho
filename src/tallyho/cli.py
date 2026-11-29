@@ -64,9 +64,18 @@ def main(argv: list[str] | None = None) -> int:
     tset = tsub.add_parser("set", help="save/replace a token; the value is prompted "
                                        "(or piped on stdin), never a CLI argument")
     tset.add_argument("name")
+    tset.add_argument("--server", default="https://ntfy.sh",
+                      help="the ntfy server this token is for - it is only ever "
+                           "sent there (default: https://ntfy.sh)")
     tsub.add_parser("list", help="saved token names (never values)")
     trm = tsub.add_parser("delete")
     trm.add_argument("name")
+
+    pw = sub.add_parser("passwd", help="set a web-UI account's password (also "
+                                        "the way back in if it's forgotten); signs "
+                                        "out all of its sessions")
+    pw.add_argument("username", nargs="?", default=None,
+                    help="account to change (default: the only account)")
 
     rp = sub.add_parser("replay", help="run the accuracy harness")
     rp.add_argument("--file", help="JSON file: a list of raw telemetry dicts")
@@ -127,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_subscriber(cfg, args)
     if args.cmd == "token":
         return _cmd_token(cfg, args)
+    if args.cmd == "passwd":
+        return _cmd_passwd(cfg, args)
     if args.cmd == "replay":
         return _cmd_replay(cfg, args)
     if args.cmd == "accuracy":
@@ -223,14 +234,19 @@ def _cmd_token(cfg, args) -> int:
             if not token:
                 print("empty token; nothing saved", file=sys.stderr)
                 return 2
-            store.set_ntfy_token(args.name, token)
-            print(f"saved token {args.name!r}")
+            try:
+                store.set_ntfy_token(args.name, token, args.server)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            print(f"saved token {args.name!r} for {store.get_ntfy_token_server(args.name)}")
         elif args.subcmd == "list":
             toks = store.list_ntfy_tokens()
             if not toks:
                 print("no tokens saved")
             for t in toks:
-                print(f"{t['name']}  {t['hint']}  used by {t['refs']} location(s)")
+                server = t["server"] or "UNBOUND - re-save with --server"
+                print(f"{t['name']}  {t['hint']}  {server}  used by {t['refs']} location(s)")
         elif args.subcmd == "delete":
             refs = store.ntfy_token_refs(args.name)
             if refs:
@@ -241,6 +257,48 @@ def _cmd_token(cfg, args) -> int:
                 print(f"no token named {args.name!r}", file=sys.stderr)
                 return 2
             print(f"deleted token {args.name!r}")
+        return 0
+    finally:
+        store.close()
+
+
+def _cmd_passwd(cfg, args) -> int:
+    """Reset a web-UI password from the shell (prompted twice, or one line on
+    stdin when piped), and revoke all of that account's sessions."""
+    from .auth import MAX_PASSWORD_LEN, MIN_PASSWORD_LEN, hash_password
+
+    store = Store(cfg.db_path)
+    try:
+        users = store.list_usernames()
+        if not users:
+            print("no account yet - run 'tallyho run' and complete first-run setup",
+                  file=sys.stderr)
+            return 2
+        username = args.username
+        if username is None:
+            if len(users) > 1:
+                print("several accounts exist; name one: " + ", ".join(users),
+                      file=sys.stderr)
+                return 2
+            username = users[0]
+        if username not in users:
+            print(f"no account named {username!r}", file=sys.stderr)
+            return 2
+        if sys.stdin.isatty():
+            import getpass
+            pw = getpass.getpass(f"new password for {username!r}: ")
+            if getpass.getpass("again: ") != pw:
+                print("passwords don't match; nothing changed", file=sys.stderr)
+                return 2
+        else:
+            pw = sys.stdin.readline().rstrip("\n")
+        if not MIN_PASSWORD_LEN <= len(pw) <= MAX_PASSWORD_LEN:
+            print(f"password must be {MIN_PASSWORD_LEN}-{MAX_PASSWORD_LEN} characters",
+                  file=sys.stderr)
+            return 2
+        store.set_user_password(username, hash_password(pw))
+        n = store.delete_sessions(username)
+        print(f"password updated for {username!r}; signed out {n} session(s)")
         return 0
     finally:
         store.close()

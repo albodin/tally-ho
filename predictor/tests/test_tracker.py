@@ -801,3 +801,61 @@ def test_active_serials_tracks_lifecycle(flight):
     tracker.check_timeouts(
         fl.last_seen + timedelta(seconds=cfg.tracker.stale_flight_seconds + 1))
     assert fl.serial not in tracker.active_serials()
+
+
+def test_bogus_first_frame_does_not_force_burst():
+    """One corrupt *first* fix at 40 km, then a real ascent from 5 km: once the
+    teleport gate concedes, the bogus anchor must not make the climb read as a
+    35 km drop - no BURST/DESCENT for a sonde that is going up (the gate used
+    to concede but keep ``max_alt`` poisoned, and with no ``burst_alt`` the
+    false burst could never revert)."""
+    cfg = Config()
+    tracker = FlightTracker(cfg)
+    frames = _frames_from_alts("POISON1", [40_000.0] + [5_000.0 + 5.0 * i
+                                                       for i in range(1, 400)])
+    fl, states, events = run_flight(tracker, frames)
+    assert TrackerEvent.BURST not in events
+    assert fl.state == FlightState.ASCENT
+    assert fl.max_alt == pytest.approx(frames[-1].alt)
+
+
+def test_teleport_concession_keeps_real_apogee():
+    """A flight that genuinely climbed keeps its apogee through a gate
+    concession - only the frame-pair anchors reset, not the history."""
+    cfg = Config()
+    tracker = FlightTracker(cfg)
+    alts = [200.0 + 5.0 * i for i in range(600)]          # real climb to ~3.2 km
+    frames = _frames_from_alts("KEEP1", alts)
+    fl, _, _ = run_flight(tracker, frames)
+    top = fl.max_alt
+    assert fl.ascended
+    # consistent teleport 111 km north at the same altitude
+    jump = _frames_from_alts("KEEP1", [alts[-1] + 5.0 * i for i in range(1, 12)],
+                             lat=46.0, t0=600.0)
+    fl, _, _ = run_flight(tracker, jump)
+    assert fl.last_lat == pytest.approx(46.0)
+    assert fl.max_alt >= top
+
+
+def test_same_epoch_frames_from_other_receivers_are_duplicates(caplog):
+    """Two receivers decoding the same 1 Hz fix report it at the same (or a
+    few-ms-different) timestamp with slightly different positions: a
+    duplicate, not a teleport - dropped without a 'teleport' log line and
+    without advancing the glitch streak."""
+    cfg = Config()
+    tracker = FlightTracker(cfg)
+    frames = _frames_from_alts("DUP1", [1000.0 + 5.0 * i for i in range(30)])
+    run_flight(tracker, frames)
+    last = frames[-1]
+    dupes = [
+        Frame(serial="DUP1", lat=last.lat + 0.001, lon=last.lon, alt=last.alt + 3,
+              t=last.t + off, dt=last.dt, frame=last.frame, type="RS41")
+        for off in (0.0, 0.004, 0.3)
+    ]
+    with caplog.at_level("INFO", logger="windfall.tracker"):
+        for d in dupes:
+            fl, events = tracker.update(d)
+            assert events == []
+    assert not any("teleport" in r.getMessage() for r in caplog.records)
+    assert fl.glitch_count == 0
+    assert fl.last_lat == pytest.approx(last.lat)       # first decode kept

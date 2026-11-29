@@ -15,22 +15,26 @@
 # Secrets (ntfy tokens) are NEVER stored here - add them in the web UI (or
 # `tallyho token set NAME`); watched locations reference them by name.
 
-# db_path = "data/tallyho.db"
-# log_level = "INFO"
-# health_file = "data/heartbeat"
+# db_path = "data/tallyho.db"       # SQLite database (flights, predictions, alerts, settings)
+# log_level = "INFO"                # log verbosity: DEBUG, INFO, WARNING or ERROR
+# health_file = "data/heartbeat"    # heartbeat file the container healthcheck reads
 # health_stale_seconds = 120.0      # pipeline is unhealthy if no frame within this window
 # tick_seconds = 15.0               # maintenance cadence (landed-by-timeout, heartbeat)
-# subscriber_reload_seconds = 300.0 # re-read subscribers/ROI from the DB
+# subscriber_reload_seconds = 300.0  # re-read watched locations / capture area from the DB
+# Delete finished flights' time series (prediction history, flown track,
+# predicted path, alert records) older than this many days; flight and landing
+# summaries are kept for climatology. 0 = keep everything forever.
+# history_retention_days = 0.0
 # IANA timezone for human-facing times (dashboard clock + ntfy ETAs). Empty
 # means "auto": honor the TZ env var (how docker-compose passes it), else UTC.
 # display_tz = ""
 
 [ingest]
 # reorder_hold_seconds = 3.0        # reorder window before finite-differencing
-# dedup_ttl_seconds = 60.0
+# dedup_ttl_seconds = 60.0          # how long a frame is remembered for de-duplication
 # reconnect_base_seconds = 1.0      # exponential backoff base
-# reconnect_max_seconds = 120.0
-# reconnect_jitter = 0.3
+# reconnect_max_seconds = 120.0     # reconnect backoff ceiling
+# reconnect_jitter = 0.3            # ± random fraction added to each reconnect delay
 # backfill_enabled = true           # sonde first heard mid-air: fetch the frames we missed from SondeHub
 # backfill_timeout_seconds = 60.0   # per history fetch
 # A tracked flight silent this long gets a history fetch too: frames missed
@@ -38,10 +42,15 @@
 # real fate - a landing during a restart becomes a real landing alert - instead
 # of a timeout expiry hours later.
 # backfill_silent_seconds = 300.0
+# backfill_max_gap_hours = 6.0      # cut fetched history at a silence this long (serials get reused)
+# max_future_seconds = 300.0        # drop frames stamped further than this ahead of now (bad clocks)
+# Reconnect when the stream delivers nothing for this long (0 = never) - the
+# global firehose is never quiet, so silence means a wedged connection.
+# stall_reconnect_seconds = 120.0
 
 [tracker]
 # burst_drop_m = 300.0              # alt below running max to call burst
-# burst_consecutive = 3
+# burst_consecutive = 3             # consecutive falling frames needed to call burst
 # A flight may only enter DESCENT once its apogee is this far above the ground:
 # a sonde cold-starting on the launch pad can fake a sustained "descent" (GPS
 # altitude settling) and must not walk to DESCENT → LANDED before launch.
@@ -51,11 +60,11 @@
 # landing_truth_min_fall_m = 1000.0
 # ascent_min_gain_m = 500.0         # must climb this far above the first fix before a burst is recorded
 # burst_revert_climb_m = 500.0      # climb back above a called burst that undoes it (downdraft/GPS spike)
-# float_rate_abs_mps = 1.0
-# float_min_alt_m = 12000.0
-# float_window_seconds = 300.0
-# landed_alt_above_ground_m = 300.0
-# landed_timeout_seconds = 180.0
+# float_rate_abs_mps = 1.0          # |vertical rate| below this counts as floating
+# float_min_alt_m = 12000.0         # only consider FLOAT above this altitude
+# float_window_seconds = 300.0      # floating must last this long to declare FLOAT
+# landed_alt_above_ground_m = 300.0  # within this height of the ground counts as down
+# landed_timeout_seconds = 180.0    # silent this long while low → LANDED
 # A DESCENT flight that drops below the radio horizon above the low band is on
 # the ground within minutes; after this gap it is closed out (no landing-truth
 # record - the last fix was nowhere near the ground).
@@ -77,23 +86,23 @@
 # Ground pings heard after a timeout landing refine the recorded position once
 # they move this far horizontally (or this much lower); sized above GPS wander.
 # landing_refine_move_m = 50.0
-# landing_refine_alt_m = 30.0
+# landing_refine_alt_m = 30.0       # late ground pings refine a timeout landing only if this much lower
 # Flown-track breadcrumb capture (the actual path on the map): keep a point once
 # the sonde moves this far horizontally, OR this much vertically, OR this long passes.
 # track_min_move_m = 250.0
-# track_min_alt_m = 200.0
-# track_min_interval_s = 30.0
+# track_min_alt_m = 200.0           # keep a flown-track point after this much climb/fall ...
+# track_min_interval_s = 30.0       # ... or this long since the last kept point
 # Vertical rate = least-squares regression over this window, not a single noisy
 # frame pair; falls back to the frame pair below the point/span minimums.
 # vrate_window_seconds = 25.0
-# vrate_min_points = 3
-# vrate_min_span_seconds = 4.0
+# vrate_min_points = 3              # fewer frames in the window → use the last frame pair
+# vrate_min_span_seconds = 4.0      # ... or when the window spans less time than this
 # Frame-level teleport gate: reject a frame implying an impossible speed from
 # the last accepted fix; accept after this many consecutive rejections (the
 # sonde genuinely is where it says).
 # glitch_horizontal_mps = 250.0
-# glitch_vertical_mps = 150.0
-# glitch_accept_after = 5
+# glitch_vertical_mps = 150.0       # faster vertical jumps are rejected as glitches
+# glitch_accept_after = 5           # accept a 'glitch' position after this many in a row
 
 [profile]
 # bin_size_m = 150.0               # wind-profile altitude bin
@@ -111,23 +120,23 @@
 
 [descent]
 # transient_seconds = 45.0         # exclude post-burst transient
-# transient_drop_m = 1000.0
+# transient_drop_m = 1000.0         # ... or the first this-many metres of descent
 # b_min = 2.0                      # ballistic constant clamp
-# b_max = 30.0
-# recency_halflife_s = 120.0
-# min_fit_points = 4
+# b_max = 30.0                      # upper clamp of the fitted ballistic constant
+# recency_halflife_s = 120.0        # weight recent descent samples more (half-life)
+# min_fit_points = 4                # fewer samples → single-point estimate instead of a fit
 # default_b = 5.5                  # pre-burst / no-data ballistic constant
 # Descent character sometimes changes mid-fall (remnants detach, the chute
 # inflates lower down); a relative jump bigger than this resets the fit to
 # post-change samples only.
 # regime_change_rel = 0.25
-# regime_recent_points = 12
+# regime_recent_points = 12         # window of recent samples for the regime-change test
 # prior_strength = 6.0             # pseudo-count weight of the climatology B prior
 
 [integrator]
 # dt_seconds = 1.0                 # Heun (midpoint-averaged) step
-# max_iterations = 200000
-# max_sim_seconds = 21600.0
+# max_iterations = 200000           # runaway guard for one trajectory
+# max_sim_seconds = 21600.0         # longest flight time simulated (6 h)
 
 [ensemble]                         # Monte Carlo landing ensemble
 # enabled = true                   # landing = ensemble mean; radius = member spread
@@ -137,19 +146,19 @@
 # min_interval_seconds = 60.0      # refresh cadence per flight (sonde time); cached
 #                                  # offset rides the per-frame prediction in between
 # wind_sigma_measured_mps = 1.2    # wind error inside the measured column
-# wind_sigma_extrapolated_mps = 3.0
+# wind_sigma_extrapolated_mps = 3.0  # ... in extrapolated / forecast air
 # wind_corr_length_m = 1500.0      # vertical correlation of the wind error
 # wind_bias_sigma_mps = 1.5        # per-member constant offset (shared model bias)
 # wind_stats_enabled = true        # size wind spread from this flight's ascent residual
 # wind_stats_min_bins = 8          # residual samples needed to trust the per-flight stats
 # wind_stats_extrap_k = 1.5        # extrapolated-column error vs measured residual
-# wind_stats_sigma_floor_mps = 0.5 # never claim a tighter wind error than this
-# wind_stats_sigma_cap_mps = 15.0
+# wind_stats_sigma_floor_mps = 0.5  # never claim a tighter wind error than this
+# wind_stats_sigma_cap_mps = 15.0   # ... or worse than this
 # b_sigma_rel_fit = 0.05           # relative B spread floor for a real fit
 # b_sigma_rel_shortcut = 0.18      # ...for the single-point shortcut
 # b_sigma_rel_preburst = 0.30      # ...for the assumed pre-burst chute
 # burst_alt_sigma_m = 1500.0       # pre-burst spreads
-# ascent_rate_sigma_rel = 0.10
+# ascent_rate_sigma_rel = 0.10      # pre-burst: relative ascent-rate spread
 # quantile = 0.68                  # radius = this quantile of the member spread
 # Fixed RNG seed for reproducible runs; omit for stable per-flight seeding.
 # seed = 12345
@@ -158,9 +167,9 @@
 
 [uncertainty]                      # heuristic fallback when the ensemble is off
 # base_km = 0.3                    # calibration knobs - tune via replay/backtest
-# per_hour_measured_km = 1.5
-# per_hour_extrapolated_km = 6.0
-# fit_residual_km_per_mps = 0.15
+# per_hour_measured_km = 1.5        # km of error per hour flown in measured winds
+# per_hour_extrapolated_km = 6.0    # ... per hour in extrapolated / forecast winds
+# fit_residual_km_per_mps = 0.15    # descent-fit residual's contribution
 # radius_scale = 1.0               # multiplier on every published radius; the
 #                                  # backtest's "radius scale for 68%" drops in here
 
@@ -187,12 +196,16 @@
 # dropped (no landing record, no alert) - whether the sonde flew away or a
 # subscriber edit moved/shrank the box.
 
-[notify]
-# map_url_template = "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=13/{lat}/{lon}"
-# track_url_template = "https://sondehub.org/{serial}"
-# update_move_km = 5.0
-# update_throttle_seconds = 600.0
-# request_timeout_seconds = 10.0
+[notify]                           # ntfy push alerts (who gets them: each watched location)
+# Per-location choices - which alert kinds, quiet hours, the outlook threshold -
+# live on the watched location itself (dashboard → Locations & alerts).
+# Where tapping a push goes: {lat}/{lon} = the (predicted) landing, {zoom} =
+# 13 for a live flight, 9 for an outlook forecast.
+# map_url_template = "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map={zoom}/{lat}/{lon}"  # tap target of a push
+# track_url_template = "https://sondehub.org/{serial}"   # the "Open track" button ({serial})
+# update_move_km = 5.0              # re-alert a descending sonde when its predicted landing moves this far
+# update_throttle_seconds = 600.0   # at most one such update per flight and location in this window
+# request_timeout_seconds = 10.0    # per ntfy publish attempt (failures retry after 5 s, 30 s, 2 min)
 
 [outlook]                          # hypothetical future launches from known sites
 # Simulate the scheduled launches of nearby sites (SondeHub's site registry +
@@ -207,6 +220,12 @@
 # refresh_hours = 6.0              # recompute at least this often (also on new GFS cycle / ROI change)
 # notify_lead_hours = 48.0         # alert only for launches within this window (the map shows all)
 # notify_probability = 0.15        # alert when this fraction of ensemble members lands inside
+# The outlook push is ONE evolving digest per location (replaced in place on
+# Android/web). It is re-sent only on a material change: a launch newly
+# qualifies or drops out, or its chance moves by notify_change.
+# notify_change = 0.2               # re-push when a listed launch's chance moves this much
+# notify_firm_hours = 12.0          # a launch this close ...
+# notify_firm_probability = 0.5     # ... at this chance "firms up": default priority (else silent)
 # wind_sigma_scale = 1.0           # widen the ensemble wind spread for long-lead forecasts
 # workers = 0                      # parallel launch simulations per refresh (0 = auto:
 #                                  # half the CPU cores, max 4); reniced like the
@@ -234,9 +253,9 @@
 # a subscriber edit that grows the ROI fetches the new tiles within a check).
 # Set false to manage tiles yourself (read-only mount, own tile set).
 # download_in_process = true
-# download_check_seconds = 300.0
+# download_check_seconds = 300.0    # how often to look for missing tiles
 # download_workers = 4             # parallel tile fetches per pass (1..16)
-# download_url = "https://copernicus-dem-30m.s3.amazonaws.com/{name}/{name}.tif"
+# download_url = "https://copernicus-dem-30m.s3.amazonaws.com/{name}/{name}.tif"  # tile URL template ({name} = tile name)
 # Terrain is read as whole tiles and sampled with numpy (~0.5 us a point, vs
 # ~180 us for a rasterio read per point). This caps the per-process resident
 # set, evicted least-recently-used; a GLO-30 1°x1° tile is 52 MB. Worker
@@ -253,14 +272,14 @@
 [gfs]
 # path = "gfs"                     # GRIB cache filled by the in-app downloader
 # enabled = false                  # fallback wind source; the setup wizard asks
-# download_cadence_hours = 6.0
+# download_cadence_hours = 6.0      # how often to look for a new forecast cycle
 # download_in_process = true       # run the downloader as an in-app timer thread
 # download_workers = 4             # concurrent forecast-hour fetches per cycle (1..16)
 # Defaults download hourly forecast steps f000..f012 of UGRD/VGRD/HGT/TMP on
 # isobaric levels; the predictor interpolates the wind 4-D (lat, lon, alt, time)
 # along the trajectory.
 # download_fxx = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-# download_levels = ':(?:UGRD|VGRD|HGT|TMP):\d+(?:\.\d+)? mb:'
+# download_levels = ':(?:UGRD|VGRD|HGT|TMP):\d+(?:\.\d+)? mb:'  # GRIB fields fetched (regex over the index)
 # A cycle only becomes usable this long after its run time (GFS publishes
 # ~3.5-4 h late); keeps backtests honest, a no-op for live caches.
 # publication_latency_hours = 3.8
@@ -294,41 +313,45 @@
 # winds than GFS where it exists. Pressure files top out near 50 hPa (~20 km);
 # with both models enabled the predictor samples HRRR below the ceiling and
 # GFS above. Files are full-CONUS (variable-subset); windowed at read time.
-# path = "hrrr"
+# path = "hrrr"                     # HRRR GRIB cache directory
 # enabled = false                  # CONUS only; the setup wizard asks
 # ceiling_m = 20000.0              # hand over to GFS above this altitude
 # blend_ramp_m = 1500.0            # width of the HRRR→GFS blend zone
 # window_deg = 3.0                 # subgrid half-width loaded around the flight
 # download_cadence_hours = 1.0     # HRRR runs hourly
-# download_in_process = true
-# download_fxx = [0, 1, 2, 3]
-# download_levels = ':(?:UGRD|VGRD|HGT|TMP):\d+(?:\.\d+)? mb:'
+# download_in_process = true        # run the downloader as an in-app timer thread
+# download_fxx = [0, 1, 2, 3]       # forecast hours fetched per cycle
+# download_levels = ':(?:UGRD|VGRD|HGT|TMP):\d+(?:\.\d+)? mb:'  # GRIB fields fetched (regex over the index)
 # publication_latency_hours = 1.0  # HRRR publishes ~50 min after the hour
-# keep_hours = 0.0                 # live-download cache pruning; 0 = off (see [gfs])
+# HRRR is ~0.5 GB per hourly cycle (~12 GB/day unpruned), so unlike GFS its
+# live cache prunes by default; pinned/backtest downloads never prune. 0 = off.
+# keep_hours = 24.0
+# cube_cache_mb = 1024.0           # decoded HRRR window cubes (~50-100 MB each); hard cap 2x
 
 [web]                              # dashboard UI, served in-process by `tallyho run`
-# enabled = true
+# enabled = true                    # serve the dashboard from 'tallyho run'
 # host = "127.0.0.1"               # bare-metal default; the Docker image binds 0.0.0.0
 #                                  # (login required - set up on first run)
-# port = 8080
+# port = 8080                       # dashboard port
+# secure_cookies = false           # true behind a TLS reverse proxy (HTTPS-only session cookie)
 
 [colors]                           # dashboard map colors ("#rrggbb" hex) + opacities
 # Applied when the dashboard page loads - save, then reload the map to see them.
 # The *_opacity knobs are 0-1 (0 = invisible, 1 = solid).
 # track = "#5ad1c8"                # flown-track line (where the sonde has actually been)
-# track_opacity = 0.85
+# track_opacity = 0.85              # flown-track line opacity (0-1)
 # path_measured = "#4ea1ff"       # predicted path drawn from measured winds
 # path_gfs = "#a98bff"            # predicted path drawn from model (GFS/HRRR) winds
 # path_extrapolation = "#8b9bb0"  # predicted path when winds had to be extrapolated
-# path_opacity = 0.8
+# path_opacity = 0.8                # predicted-path line opacity (0-1)
 # prediction = "#ffb454"          # predicted-landing crosshair + uncertainty circle
 # prediction_fill_opacity = 0.08  # uncertainty-circle fill
 # landing = "#7bd88f"             # actual-landing dot
-# landing_fill_opacity = 0.35
+# landing_fill_opacity = 0.35       # actual-landing dot fill opacity (0-1)
 # watch = "#7bd88f"               # active watched-location ring
 # watch_opacity = 0.95            # ring stroke (active rings; inactive stay faded)
 # watch_fill_opacity = 0.15       # ring fill
 # outlook = "#e07be0"             # future-outlook crosshair + uncertainty circle
 # outlook_fill_opacity = 0.06     # outlook uncertainty-circle fill
 # outlook_path = "#e07be0"        # outlook predicted-path line (hypothetical future flight)
-# outlook_path_opacity = 0.5
+# outlook_path_opacity = 0.5        # outlook path line opacity (0-1)

@@ -53,6 +53,7 @@ import logging
 import os
 import sys
 import threading
+import time
 
 from .predict_proc import predict_in_worker
 
@@ -64,6 +65,9 @@ log = logging.getLogger(__name__)
 _WORKER_NICE = 10
 
 _MAX_WORKERS = 16
+
+# minimum spacing between process-pool rebuilds (see _replace_broken)
+_POOL_REBUILD_MIN_S = 5.0
 
 
 def _auto_workers() -> int:
@@ -105,6 +109,10 @@ class PredictWorker:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._executor = None            # ProcessPoolExecutor in process mode
+        self._pool_args: tuple | None = None
+        self._pool_lock = threading.Lock()
+        self._pool_rebuilt_at = float("-inf")
+        self.pool_rebuilds = 0
         self._running = False
 
     # ---- consumer-thread API ------------------------------------------------
@@ -143,22 +151,8 @@ class PredictWorker:
         n = max(1, min(_MAX_WORKERS, n))
         self._stop.clear()
         if proc_cfg is not None:
-            import multiprocessing
-            from concurrent.futures import ProcessPoolExecutor
-
-            from windfall.config import split_worker_budgets
-
-            from . import predict_proc
-
-            # spawn, never fork: this process is full of threads by now
-            self._executor = ProcessPoolExecutor(
-                max_workers=n,
-                mp_context=multiprocessing.get_context("spawn"),
-                initializer=predict_proc.init_worker,
-                # workers split the cache budgets so the pool as a whole stays
-                # within the configured MBs instead of multiplying them by n
-                initargs=(split_worker_budgets(proc_cfg, n),),
-            )
+            self._pool_args = (n, proc_cfg)
+            self._executor = self._new_executor()
         self._running = True
         self._threads = [
             threading.Thread(target=self._loop, name=f"predict-{i}", daemon=True)
@@ -169,6 +163,44 @@ class PredictWorker:
         log.info("started %d prediction worker %s", n,
                  "process(es)" if self._executor is not None else "thread(s)")
         return True
+
+    def _new_executor(self):
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+
+        from windfall.config import split_worker_budgets
+
+        from . import predict_proc
+
+        n, proc_cfg = self._pool_args
+        # spawn, never fork: this process is full of threads by now
+        return ProcessPoolExecutor(
+            max_workers=n,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=predict_proc.init_worker,
+            # workers split the cache budgets so the pool as a whole stays
+            # within the configured MBs instead of multiplying them by n
+            initargs=(split_worker_budgets(proc_cfg, n),),
+        )
+
+    def _replace_broken(self, broken) -> None:
+        """A pool whose worker died (OOM kill, segfault) is broken for good -
+        every later submit raises - so swap in a fresh one. Dispatcher threads
+        race here; only the first to see a given broken pool replaces it, and
+        not more often than every _POOL_REBUILD_MIN_S (a pool that dies on
+        start, e.g. a failing initializer, must not spin)."""
+        with self._pool_lock:
+            if self._stop.is_set() or self._executor is not broken:
+                return
+            wait = self._pool_rebuilt_at + _POOL_REBUILD_MIN_S - time.monotonic()
+            if wait > 0 and self._stop.wait(wait):
+                return
+            log.warning("prediction process pool broke (a worker died); "
+                        "starting a new one")
+            broken.shutdown(wait=False, cancel_futures=True)
+            self._executor = self._new_executor()
+            self._pool_rebuilt_at = time.monotonic()
+            self.pool_rebuilds += 1
 
     def stop(self) -> None:
         self._running = False
@@ -220,15 +252,20 @@ class PredictWorker:
         the dispatcher; the GIL-free compute happens in the subprocess)."""
         if self._executor is None:
             return self.predict_fn(snap, now)
+        from concurrent.futures.process import BrokenProcessPool
+
         # closures don't pickle; the worker's predictor wires its own filler
         snap.profile.gfs_fill = None
+        executor = self._executor
         try:
-            return self._executor.submit(predict_in_worker, snap, now).result()
+            return executor.submit(predict_in_worker, snap, now).result()
         except BaseException as e:  # noqa: BLE001
             # CancelledError (BaseException since 3.8) during stop() must not
             # kill the dispatcher thread with an unhandled-exception traceback
             if self._stop.is_set():
                 return None
+            if isinstance(e, BrokenProcessPool):
+                self._replace_broken(executor)
             raise RuntimeError("process-pool prediction failed") from e
 
     def _pop(self) -> tuple | None:

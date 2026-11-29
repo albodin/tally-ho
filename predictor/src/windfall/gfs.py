@@ -236,7 +236,29 @@ def select_bracketing(
     after = [i for i in cands if i.valid_time >= when]
     lo = before[-1] if before else cands[0]
     hi = after[0] if after else cands[-1]
+    if not after and when - hi.valid_time > _STALE_GRACE:
+        _warn_stale(cycle, hi.valid_time, when)
     return (lo, hi)
+
+
+# Past the newest cycle's last forecast hour select_bracketing clamps (winds
+# held constant) - right for a few minutes of overrun, silently wrong once the
+# downloader has been failing for hours. Warn once per cycle beyond this.
+_STALE_GRACE = timedelta(hours=1)
+_stale_warned: set[datetime] = set()
+
+
+def _warn_stale(cycle: datetime, horizon: datetime, when: datetime) -> None:
+    if cycle in _stale_warned:
+        return
+    if len(_stale_warned) > 256:      # bounded: cycles only ever move forward
+        _stale_warned.clear()
+    _stale_warned.add(cycle)
+    log.warning(
+        "newest GRIB cycle %s only covers to %s, %.1f h before %s - winds held "
+        "constant past its last forecast hour (are downloads failing?)",
+        cycle.isoformat(), horizon.isoformat(),
+        (when - horizon).total_seconds() / 3600.0, when.isoformat())
 
 
 def cycle_coverage(infos: list[GribFileInfo]) -> tuple[datetime, datetime] | None:
@@ -350,9 +372,12 @@ class WindCube:
             u, v = u[:, :, ::-1], v[:, :, ::-1]
             temp_k = temp_k[:, :, ::-1] if temp_k is not None else None
         order = np.argsort(np.nanmean(heights.reshape(heights.shape[0], -1), axis=1))
-        heights, u, v = heights[order], u[order], v[order]
-        temp_k = temp_k[order] if temp_k is not None else None
-        pressure_pa = pressure_pa[order] if pressure_pa is not None else None
+        if not np.array_equal(order, np.arange(order.size)):
+            # fancy indexing copies every array - skipped when already sorted
+            # (assemble_cube pre-sorts, so the decode peak holds one cube less)
+            heights, u, v = heights[order], u[order], v[order]
+            temp_k = temp_k[order] if temp_k is not None else None
+            pressure_pa = pressure_pa[order] if pressure_pa is not None else None
         return cls(valid_time=valid_time, lats=lats, lons=lons,
                    heights=np.ascontiguousarray(heights),
                    u=np.ascontiguousarray(u), v=np.ascontiguousarray(v),
@@ -480,6 +505,24 @@ def assemble_cube(
     ]
     if not common:
         return None
+    # Write every level straight into its final slot - ascending height,
+    # ascending lat/lon axes - so WindCube.from_grid finds the arrays already
+    # normalised and keeps them instead of fancy-index copying all four. At
+    # 0.25° global that copy was a whole extra cube (~1 GB) alive at the decode
+    # peak. Same values in the same places as sorting afterwards: the level
+    # order is the same mean-height argsort from_grid would compute.
+    lat_sl = (slice(None, None, -1) if u.lats.size > 1 and u.lats[0] > u.lats[-1]
+              else slice(None))
+    lon_sl = (slice(None, None, -1) if u.lons.size > 1 and u.lons[0] > u.lons[-1]
+              else slice(None))
+
+    def mean_height(lvl: float) -> float:
+        if lvl in gh_by:
+            return float(np.nanmean(gh_by[lvl]))
+        return pressure_to_altitude(lvl * 100.0)
+
+    order = np.argsort(np.array([mean_height(lvl) for _, lvl in common]))
+    common = [common[i] for i in order]
     nlat, nlon = u.vals.shape[1], u.vals.shape[2]
     heights = np.empty((len(common), nlat, nlon), dtype=float)
     uu = np.empty_like(heights)
@@ -489,20 +532,24 @@ def assemble_cube(
     pressures = np.empty(len(common), dtype=float)
     for i, (k, lvl) in enumerate(common):
         pressures[i] = lvl * 100.0
-        uu[i] = u.vals[k]
-        vv[i] = v_by[lvl]
+        uu[i] = u.vals[k][lat_sl, lon_sl]
+        vv[i] = v_by[lvl][lat_sl, lon_sl]
         if lvl in gh_by:
-            heights[i] = gh_by[lvl]
+            heights[i] = gh_by[lvl][lat_sl, lon_sl]
         else:
             heights[i].fill(pressure_to_altitude(lvl * 100.0))
         if lvl in t_by:
-            temps[i] = t_by[lvl]
+            temps[i] = t_by[lvl][lat_sl, lon_sl]
         else:
             have_all_temps = False
+    if not have_all_temps:
+        del temps        # don't hold a dead cube-sized array through from_grid
+        temps = None
     return WindCube.from_grid(
-        valid_time=valid_time, lats=u.lats, lons=u.lons,
-        heights=heights, u=uu, v=vv,
-        temp_k=temps if have_all_temps else None,
+        valid_time=valid_time,
+        lats=np.asarray(u.lats, dtype=float)[lat_sl].copy(),
+        lons=np.asarray(u.lons, dtype=float)[lon_sl].copy(),
+        heights=heights, u=uu, v=vv, temp_k=temps,
         pressure_pa=pressures, proj=proj,
     )
 
@@ -793,6 +840,16 @@ def load_cube_store(grib_path: str | Path) -> WindCube | None:
         return None
 
 
+_CUBE_TMP_MAX_AGE_S = 3600.0
+
+
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return float("inf")       # vanished meanwhile: nothing to prune
+
+
 def prune_cube_stores(path: Path) -> int:
     """Delete ``*.cube`` sidecars whose GRIB is gone (pruned by another
     product's sweep, or removed by hand). Safe regardless of product scoping:
@@ -800,9 +857,14 @@ def prune_cube_stores(path: Path) -> int:
     n = 0
     try:
         stores = [p for p in path.rglob("*.cube") if p.is_dir()]
-        # a save interrupted mid-write (worker killed) leaves its tmp dir; the
-        # pid in the name is gone, so nothing else will ever clean it
-        stale_tmp = [p for p in path.rglob("*.cube.tmp*") if p.is_dir()]
+        # A save interrupted mid-write (worker killed) leaves its tmp dir; the
+        # pid in the name is gone, so nothing else will ever clean it. Only
+        # old ones, though: a fresh tmp dir is another process's save in
+        # flight right now - deleting it under the writer just wastes its
+        # decode (and races its rename). No real save takes anywhere near this.
+        cutoff = time.time() - _CUBE_TMP_MAX_AGE_S
+        stale_tmp = [p for p in path.rglob("*.cube.tmp*")
+                     if p.is_dir() and _mtime(p) < cutoff]
     except OSError:
         return 0
     for tmp in stale_tmp:
@@ -832,10 +894,20 @@ class _CubeCache:
     ``_evict``)."""
 
     _CUBE_HOLD_S = 120.0
+    _ABSENT_RETRY_S = 600.0
 
     def _cube_budget_bytes(self) -> float:
         """Bytes of decoded cube to keep resident. Hosts override from config;
         unbounded here so the count cap alone applies."""
+        return float("inf")
+
+    def _cube_hard_limit_bytes(self) -> float:
+        """Ceiling the resident set never exceeds, active working set or not
+        (``_CUBE_HOLD_S`` exempts cubes in use from the ordinary budget).
+        Unbounded by default - GFS shares one global cube per file, so its
+        working set is a handful of cubes. Hosts whose cubes are keyed per
+        flight area (HRRR windows) set it: dozens of simultaneous flights each
+        holding their own pair would otherwise all count as "in use"."""
         return float("inf")
 
     def _init_cube_cache(self) -> None:
@@ -847,7 +919,9 @@ class _CubeCache:
         # known-empty bucket with another full-file scan. Critical for HRRR:
         # a flight outside the CONUS grid would otherwise re-scan gigabyte
         # files on every prediction.
-        self._absent: dict[tuple, bool] = {}
+        # key -> None (permanent: the file has nothing usable) or a monotonic
+        # retry-at time (the load raised - see _cached_cube)
+        self._absent: dict[tuple, float | None] = {}
         self._loading: dict[tuple, threading.Event] = {}
         self._cube_lock = threading.Lock()
 
@@ -857,7 +931,10 @@ class _CubeCache:
         while True:
             with self._cube_lock:
                 if key in self._absent:
-                    return None
+                    retry_at = self._absent[key]
+                    if retry_at is None or time.monotonic() < retry_at:
+                        return None
+                    del self._absent[key]        # transient mark lapsed: retry
                 cube = self._cubes.pop(key, None)
                 if cube is not None:
                     self._cubes[key] = cube   # LRU: a hit refreshes recency...
@@ -872,12 +949,22 @@ class _CubeCache:
             # the cube was already evicted, the loop resolves it afresh.
             ev.wait()
         cube = None
+        transient = True     # until load() returns: an exception is transient
         try:
             cube = load()
+            transient = False
+        except Exception:
+            # A load that *raised* (I/O error, MemoryError, a lock failure) is
+            # no verdict on the file: mark it absent only for a while, so one
+            # bad moment doesn't cost that forecast hour its model winds for
+            # the file's whole lifetime. A None return is the deterministic
+            # "nothing usable here" and stays remembered.
+            log.exception("loading wind cube %s failed; retrying in %.0f s",
+                          key[0], self._ABSENT_RETRY_S)
         finally:
             with self._cube_lock:
                 if cube is None:
-                    self._mark_absent(key)
+                    self._mark_absent(key, transient=transient)
                 else:
                     self._evict()
                     self._cubes[key] = cube
@@ -930,14 +1017,19 @@ class _CubeCache:
             if victim is None:      # everything left is in active use
                 break
             self._drop(victim)
+        hard = self._cube_hard_limit_bytes()
+        while self._cubes and self._cube_bytes > hard:
+            self._drop(next(iter(self._cubes)))   # LRU, hold notwithstanding
 
-    def _mark_absent(self, key: tuple) -> None:
+    def _mark_absent(self, key: tuple, transient: bool = False) -> None:
         """Remember a bucket that produced no cube (call under _cube_lock).
         New download cycles bring new file paths, so a mark never blocks a
-        fresh cycle - it only stops re-scanning a file known to be empty."""
+        fresh cycle - it only stops re-scanning a file known to be empty. A
+        ``transient`` mark (the load raised) lapses after _ABSENT_RETRY_S."""
         while len(self._absent) >= self._ABSENT_MAX:
             self._absent.pop(next(iter(self._absent)))
-        self._absent[key] = True
+        self._absent[key] = (time.monotonic() + self._ABSENT_RETRY_S
+                             if transient else None)
 
 
 class HerbieGFSSource(_CubeCache, GFSWindSource):
@@ -1118,12 +1210,13 @@ class HerbieGFSSource(_CubeCache, GFSWindSource):
                         for short in ("u", "v", "gh", "t")
                     }
                 cube = assemble_cube(info.valid_time, **grids)
-            if cube is None:
-                log.warning("GFS file %s has no usable wind levels", info.path)
-            return cube
-        except Exception:
-            log.exception("failed to load GFS cube from %s", info.path)
-            return None
+        except Exception as exc:
+            # propagate (re-labelled) so the cache marks it absent only
+            # transiently - see _CubeCache._cached_cube
+            raise RuntimeError(f"failed to load GFS cube from {info.path}") from exc
+        if cube is None:
+            log.warning("GFS file %s has no usable wind levels", info.path)
+        return cube
 
     @staticmethod
     def _window(lats: np.ndarray, lons: np.ndarray, lat: float, lon: float,
@@ -1349,6 +1442,7 @@ def download_gfs_cycle(
     keep_hours: float | None = None,
     workers: int | None = None,
     progress_cb=None,
+    should_stop=None,
 ) -> list:
     """Download one GFS cycle's wind region into ``dest`` (default
     ``cfg.gfs.path``) via Herbie. Shared by the in-app timer thread and the standalone
@@ -1374,7 +1468,14 @@ def download_gfs_cycle(
 
     ``progress_cb(done, total)`` is called on the calling thread after each
     forecast hour finishes (success or failure), so an embedding UI can show
-    "x of y files"; a raising callback is logged, never fatal."""
+    "x of y files"; a raising callback is logged, never fatal.
+
+    ``should_stop()`` (a no-arg callable, e.g. a stop Event's ``is_set``) is
+    polled before each forecast hour and between completions: once true,
+    queued hours are cancelled, in-flight ones finish, and the pass returns
+    what it has without pruning - so a shutdown never waits out a whole
+    100-file outlook cycle (exit-time thread joins would otherwise run every
+    queued download first)."""
     pinned = run_date is not None
     if box is None:
         log.warning("no capture ROI (no active subscribers); skipping GFS download")
@@ -1414,7 +1515,11 @@ def download_gfs_cycle(
             return []
     log.info("downloading GFS for bbox=%s cycle=%s fxx=%s", box, run_date, fxx)
 
+    stopping = should_stop if should_stop is not None else (lambda: False)
+
     def fetch(fh: int):  # pragma: no cover - needs network + herbie
+        if stopping():
+            return None
         try:
             H = Herbie(run_date, model="gfs", product=product, fxx=fh,
                        save_dir=str(staging_dir(dest)),
@@ -1443,16 +1548,26 @@ def download_gfs_cycle(
     # (submission order), so a slow first hour doesn't freeze the count.
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
+    stopped = False
     with ThreadPoolExecutor(max_workers=workers,
                             thread_name_prefix="gfs-dl") as pool:
         futs = [pool.submit(fetch, fh) for fh in fxx]
         for done, _ in enumerate(as_completed(futs), start=1):
+            if stopping():
+                stopped = True
+                for f in futs:
+                    f.cancel()        # queued hours never start
+                break
             if progress_cb is not None:
                 try:
                     progress_cb(done, len(futs))
                 except Exception:  # noqa: BLE001 - a UI callback can't sink the pass
                     log.exception("GFS download progress callback failed")
-        out = [p for f in futs if (p := f.result()) is not None]
+        out = [p for f in futs
+               if not f.cancelled() and (p := f.result()) is not None]
+    if stopped:
+        log.info("GFS download stopped early (%d of %d files)", len(out), len(fxx))
+        return out    # partial cycle: never prune older, complete ones for it
     if out and not pinned:  # pragma: no cover - needs network + herbie
         prune_grib_cache(dest, keep_hours, product=product)
         prune_staging(dest, keep_hours)

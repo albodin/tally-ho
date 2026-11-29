@@ -13,6 +13,7 @@ template this module mines for help text.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, fields, is_dataclass
@@ -40,6 +41,7 @@ RESTART_REQUIRED: frozenset[tuple[str | None, str]] = frozenset({
     ("web", "enabled"),                     # server built once at run()
     ("web", "host"),
     ("web", "port"),
+    ("web", "secure_cookies"),              # SessionMiddleware built once
     ("dem", "path"),                        # ReloadableGround built at App init
     ("dem", "enabled"),
     ("dem", "source"),
@@ -66,6 +68,7 @@ _SPECIAL_KINDS: dict[tuple[str | None, str], str] = {
     ("hrrr", "download_fxx"): "int_list",
 }
 _CHOICES: dict[tuple[str | None, str], tuple[str, ...]] = {
+    (None, "log_level"): ("DEBUG", "INFO", "WARNING", "ERROR"),
     ("profile", "correction_mode"): ("blend", "bias"),
     ("dem", "source"): ("auto", "glo30", "tiles"),
     ("predict", "pool"): ("threads", "processes"),
@@ -79,16 +82,31 @@ _RANGES: dict[tuple[str | None, str], tuple[float | None, float | None]] = {
     ("dem", "download_check_seconds"): (30, None),  # clamp in App._dem_loop
     ("outlook", "horizon_days"): (1, 16),          # GFS forecasts end at f384
     ("outlook", "notify_probability"): (0, 1),     # a member fraction
+    ("outlook", "notify_change"): (0, 1),          # a probability delta
+    ("outlook", "notify_firm_probability"): (0, 1),
+    ("outlook", "notify_firm_hours"): (0, None),
+    ("ingest", "backfill_max_gap_hours"): (0, None),   # 0 = never cut
     ("outlook", "gfs_step_hours"): (1, 12),        # bracketing-pair step
     ("outlook", "workers"): (0, 16),               # clamp in OutlookWorker._predict_all; 0 = auto
     ("outlook", "max_launches"): (0, None),        # 0 = no cap
     ("gfs", "download_workers"): (1, 16),          # clamp in download_gfs_cycle
     ("predict", "workers"): (0, 16),               # clamp in PredictWorker.start; 0 = auto
+    (None, "history_retention_days"): (0, None),   # 0 = keep forever
+    ("ingest", "max_future_seconds"): (0, None),
+    ("ingest", "stall_reconnect_seconds"): (0, None),  # 0 = never
     # CSS/Leaflet clamp opacity to [0, 1]; validate so the map never gets a
     # value it would silently reinterpret
     **{("colors", f.name): (0, 1) for f in fields(Config().colors)
        if f.name.endswith("_opacity")},
 }
+
+
+# Engine-tuning sections: the settings page folds these behind "advanced" -
+# they're the prediction model's internals, not things most installs touch.
+ADVANCED_SECTIONS: frozenset[str] = frozenset({
+    "ingest", "tracker", "profile", "descent", "integrator", "ensemble",
+    "uncertainty", "predict",
+})
 
 
 @dataclass(frozen=True)
@@ -251,6 +269,7 @@ def describe(cfg: Config) -> dict:
             "name": name,
             "title": name or "general",
             "help": section_help.get(name, ""),
+            "advanced": name in ADVANCED_SECTIONS,
             "fields": [{
                 "key": s.key,
                 "kind": s.kind,
@@ -269,6 +288,11 @@ def describe(cfg: Config) -> dict:
 
 
 def _in_range(spec: FieldSpec, value: float) -> float:
+    # NaN compares false against every bound and Python's JSON parser accepts
+    # NaN/Infinity, so reject non-finite numbers before the range check (a NaN
+    # health_stale_seconds would make the healthcheck permanently "stale")
+    if not math.isfinite(value):
+        raise ValueError("must be a finite number")
     lo, hi = spec.minimum, spec.maximum
     if (lo is not None and value < lo) or (hi is not None and value > hi):
         if lo is not None and hi is not None:
@@ -359,7 +383,27 @@ def validate_update(cfg: Config, values: dict) -> tuple[dict, dict[str, str]]:
             changed[spec.key] = val
         else:
             changed.setdefault(spec.section, {})[spec.key] = val
+    if changed and not errors:
+        errors.update(_cross_check(cfg, changed, by_dotted))
     return changed, errors
+
+
+def _cross_check(cfg: Config, changed: dict, by_dotted: dict) -> dict[str, str]:
+    """The engine's own sanity rules (dt > 0, b_min <= b_max, ...), run on a
+    candidate copy with the edit applied - the same check load_config makes,
+    so the UI can't save a file the next start would refuse to load."""
+    import copy
+
+    from windfall.config import validate_config
+
+    candidate = copy.deepcopy(cfg)
+    apply_values(candidate, changed)
+    out: dict[str, str] = {}
+    first = dotted_keys(changed)[0]   # home for a problem naming no field
+    for problem in validate_config(candidate):
+        key = problem.split(" ", 1)[0]
+        out[key if key in by_dotted else first] = problem
+    return out
 
 
 def apply_values(cfg: Config, changed: dict) -> None:

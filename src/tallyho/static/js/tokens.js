@@ -1,7 +1,7 @@
-// ntfy token manager: the form PUTs a value, the table and the watched-location
+// ntfy token manager (locations page): the form PUTs a value, the table and the watched-location
 // dropdown only ever show names + a last-4 hint - the server never returns a
 // saved token (write-only API).
-import { $, api, esc, hhmm, status } from "./util.js";
+import { $, api, clock, coalesced, esc, status } from "./util.js";
 
 let names = [];
 
@@ -20,22 +20,28 @@ function rebuildSelect(selected) {
 }
 export function setTokenSelect(name) { rebuildSelect(name); }
 
-export async function refreshTokens() {
+export const refreshTokens = coalesced(loadTokens);
+async function loadTokens() {
   const rows = await api("/api/tokens");
   names = rows.map(t => t.name);
   rebuildSelect($("f-token").value);
   const tb = $("tokens");
   if (!rows.length) {
-    tb.innerHTML = `<tr><td colspan="5" class="empty">No tokens saved - only needed for private ntfy topics.</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="6" class="empty">No tokens saved - only needed for private ntfy topics.</td></tr>`;
     return;
   }
+  // server = the ntfy origin the token is bound to; null = saved before
+  // binding existed, which the daemon refuses to send until it is re-saved
   tb.innerHTML = rows.map(t => `<tr>
     <td>${esc(t.name)}</td>
+    <td class="muted">${t.server ? esc(t.server)
+      : `<span class="warn-note">not bound to a server - re-save it</span>`}</td>
     <td class="muted">${esc(t.hint)}</td>
-    <td class="muted">${t.refs ? t.refs + " location(s)" : "-"}</td>
-    <td class="muted">${hhmm(t.updated_at)}</td>
-    <td style="white-space:nowrap">
-      <button class="tiny danger" data-tok-del="${esc(t.name)}">Delete</button>
+    <td class="muted">${t.refs ? `${t.refs} location${t.refs === 1 ? "" : "s"}` : "-"}</td>
+    <td class="muted">${clock(t.updated_at)}</td>
+    <td class="num">
+      <button type="button" class="tiny danger" data-tok-del="${esc(t.name)}"
+        aria-label="Delete token ${esc(t.name)}">Delete</button>
     </td>
   </tr>`).join("");
 }
@@ -47,10 +53,11 @@ export function initTokens() {
     try {
       await api(`/api/tokens/${encodeURIComponent(name)}`, { method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: $("t-value").value }) });
-      $("tok-form").reset();
+        body: JSON.stringify({ token: $("t-value").value,
+                               server: $("t-server").value.trim() }) });
+      $("tok-form").reset();   // restores the server field's https://ntfy.sh default
       status(`Token "${name}" saved.`, "ok");
-      await refreshTokens();
+      await refreshTokens.now();
     } catch (err) { status("Save failed: " + err.message); }
   });
 
@@ -62,7 +69,7 @@ export function initTokens() {
     try {
       await api(`/api/tokens/${encodeURIComponent(name)}`, { method: "DELETE" });
       status(`Token "${name}" deleted.`, "ok");
-      await refreshTokens();
+      await refreshTokens.now();
     } catch (err) { status("Delete failed: " + err.message); }
   });
 }

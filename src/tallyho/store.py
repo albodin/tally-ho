@@ -13,6 +13,8 @@ API accepts a value but never returns one, and only the send path reads it.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -20,7 +22,9 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
-from .models import AlertType, Prediction, Subscriber
+from .models import ALERT_KINDS, AlertType, Prediction, Subscriber, ntfy_origin
+
+log = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS subscribers (
@@ -34,15 +38,23 @@ CREATE TABLE IF NOT EXISTS subscribers (
     ntfy_token_ref TEXT,
     units         TEXT NOT NULL DEFAULT 'metric',
     active        INTEGER NOT NULL DEFAULT 1,
-    created_at    TEXT NOT NULL
+    created_at    TEXT NOT NULL,
+    alert_types   TEXT,             -- comma-joined ALERT_KINDS; NULL = all
+    quiet_start   TEXT,             -- "HH:MM" (display tz) or NULL
+    quiet_end     TEXT,
+    outlook_min_p REAL              -- NULL = outlook.notify_probability
 );
 
 -- ntfy bearer tokens, keyed by the name subscribers reference (ntfy_token_ref).
 -- Write-only outside this module: no API response ever carries `token`.
+-- `server` is the origin (scheme://host[:port]) the token is bound to: the
+-- send path attaches it only to requests for that origin. NULL = a token saved
+-- before binding existed, never attached until re-saved with a server.
 CREATE TABLE IF NOT EXISTS ntfy_tokens (
     name       TEXT PRIMARY KEY,
     token      TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    server     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS flights (
@@ -94,6 +106,10 @@ CREATE TABLE IF NOT EXISTS predictions (
 );
 CREATE INDEX IF NOT EXISTS idx_pred_flight
     ON predictions (serial, launch_day, predicted_at);
+-- The dashboard's per-refresh "what is in the air" scans: a partial index
+-- keeps them proportional to the active flights, not the whole history.
+CREATE INDEX IF NOT EXISTS idx_flights_active
+    ON flights (serial, launch_day) WHERE state != 'LANDED';
 
 -- Latest predicted trajectory per flight, for the map (one row per flight, the
 -- newest path wins). Kept out of the predictions time-series to keep that table
@@ -147,7 +163,23 @@ CREATE TABLE IF NOT EXISTS alerts (
     land_lat      REAL,
     land_lon      REAL,
     sent_at       TEXT NOT NULL,
+    detail_json   TEXT,             -- OUTLOOK/AIRBORNE: site + launch + probability
+    delivery      TEXT,             -- 'pending' | 'sent' | 'failed' (NULL = legacy)
+    delivery_detail TEXT,           -- why a delivery failed
+    delivery_at   TEXT,
     UNIQUE (subscriber_id, serial, launch_day, alert_type)
+);
+-- per-flight lookups (retract/re-key/prune) - the UNIQUE index leads with
+-- subscriber_id, so it can't serve them
+CREATE INDEX IF NOT EXISTS idx_alerts_flight ON alerts (serial, launch_day);
+
+-- The last outlook digest pushed to each watched location (one evolving ntfy
+-- notification per location): the launches it listed and the probability it
+-- showed for each, so the next refresh only re-pushes on a material change.
+CREATE TABLE IF NOT EXISTS outlook_digest (
+    subscriber_id INTEGER PRIMARY KEY,
+    items_json    TEXT NOT NULL,
+    sent_at       TEXT NOT NULL
 );
 
 -- Future-launch outlook: one row per hypothetical (site, launch time) inside
@@ -188,6 +220,16 @@ CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Server-side web sessions: the signed cookie carries only the random id, so
+-- logging out (or changing the password) actually revokes a session - a
+-- copied cookie stops working instead of living out its max-age.
+CREATE TABLE IF NOT EXISTS sessions (
+    id         TEXT PRIMARY KEY,
+    username   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
 """
 
 # The schema version of a database file lives in ``PRAGMA user_version``.
@@ -196,7 +238,7 @@ CREATE TABLE IF NOT EXISTS kv (
 # (existing databases replay it). A migration is the SQL upgrading from the
 # previous version, or a callable taking the connection when it needs Python
 # (data backfills, table rebuilds).
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 5
 
 
 def _migrate_v2_path_burst(conn: sqlite3.Connection) -> None:
@@ -234,10 +276,92 @@ CREATE TABLE IF NOT EXISTS outlook (
 );
 """
 
+def _migrate_v4_security(conn: sqlite3.Connection) -> None:
+    """v4: tokens bound to a server origin, server-side sessions, and the
+    dashboard/per-flight indexes. Column-tolerant like v2. Existing tokens are
+    bound to the origin most of their subscribers already send to (so live
+    alerts keep their auth); an unreferenced token stays unbound (NULL) and is
+    never attached until it's re-saved with a server."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(ntfy_tokens)")}
+    if "server" not in have:
+        conn.execute("ALTER TABLE ntfy_tokens ADD COLUMN server TEXT")
+    for (name,) in conn.execute(
+            "SELECT name FROM ntfy_tokens WHERE server IS NULL").fetchall():
+        counts: dict[str, int] = {}
+        for (server,) in conn.execute(
+                "SELECT ntfy_server FROM subscribers WHERE ntfy_token_ref=?", (name,)):
+            if (o := ntfy_origin(server)) is not None:
+                counts[o] = counts.get(o, 0) + 1
+        if counts:
+            best = max(counts, key=counts.get)
+            if len(counts) > 1:
+                log.warning("ntfy token %r is used with %d different servers; bound "
+                            "it to %s - re-save it to change", name, len(counts), best)
+            conn.execute("UPDATE ntfy_tokens SET server=? WHERE name=?", (best, name))
+        else:
+            log.warning("ntfy token %r isn't used by any watched location, so it "
+                        "can't be bound to a server automatically; re-save it with "
+                        "its server before using it", name)
+    conn.executescript("""
+CREATE TABLE IF NOT EXISTS sessions (
+    id         TEXT PRIMARY KEY,
+    username   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_flights_active
+    ON flights (serial, launch_day) WHERE state != 'LANDED';
+CREATE INDEX IF NOT EXISTS idx_alerts_flight ON alerts (serial, launch_day);
+""")
+
+
+def _migrate_v5_alert_prefs(conn: sqlite3.Connection) -> None:
+    """v5: per-location alert preferences, alert delivery status + outlook
+    detail, and the outlook digest state. Column-tolerant like v2. Existing
+    alert rows keep delivery NULL ("legacy - unknown")."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(subscribers)")}
+    for col, typ in (("alert_types", "TEXT"), ("quiet_start", "TEXT"),
+                     ("quiet_end", "TEXT"), ("outlook_min_p", "REAL")):
+        if col not in have:
+            conn.execute(f"ALTER TABLE subscribers ADD COLUMN {col} {typ}")
+    have = {r[1] for r in conn.execute("PRAGMA table_info(alerts)")}
+    for col in ("detail_json", "delivery", "delivery_detail", "delivery_at"):
+        if col not in have:
+            conn.execute(f"ALTER TABLE alerts ADD COLUMN {col} TEXT")
+    conn.executescript("""
+CREATE TABLE IF NOT EXISTS outlook_digest (
+    subscriber_id INTEGER PRIMARY KEY,
+    items_json    TEXT NOT NULL,
+    sent_at       TEXT NOT NULL
+);
+""")
+
+
 _MIGRATIONS: dict[int, str | Callable[[sqlite3.Connection], None]] = {
     2: _migrate_v2_path_burst,
     3: _MIGRATE_V3_OUTLOOK,
+    4: _migrate_v4_security,
+    5: _migrate_v5_alert_prefs,
 }
+
+# Per-flight time-series tables that history retention prunes (flights and
+# landings rows stay: they feed climatology and are tiny).
+_HISTORY_TABLES = ("predictions", "flight_track", "prediction_paths",
+                   "wind_profiles", "descent_samples", "alerts")
+
+
+def _restrict_permissions(path: str) -> None:
+    """Owner-only access for the database files: they hold the session signing
+    secret (anyone who can read it can forge an admin cookie), the password
+    hash and the ntfy tokens. SQLite creates -wal/-shm with the main file's
+    mode, but they may predate this, so fix all three."""
+    for suffix in ("", "-wal", "-shm"):
+        f = path + suffix
+        try:
+            if os.path.exists(f) and (os.stat(f).st_mode & 0o077):
+                os.chmod(f, 0o600)
+        except OSError as exc:   # e.g. a read-only bind mount: warn, carry on
+            log.warning("could not restrict permissions on %s: %s", f, exc)
 
 
 def _like_prefix(prefix: str) -> str:
@@ -259,6 +383,29 @@ def _dt(s: str | None) -> datetime | None:
     return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 
+def _alert_types_col(kinds) -> str | None:
+    """Subscriber.alert_types -> column: None when it's every kind (so a kind
+    added later defaults on for existing locations), else comma-joined."""
+    kinds = tuple(k for k in ALERT_KINDS if k in (kinds or ()))
+    return None if kinds == ALERT_KINDS else ",".join(kinds)
+
+
+def _alert_types_from_col(v: str | None) -> tuple[str, ...]:
+    if v is None:
+        return ALERT_KINDS
+    have = {k.strip() for k in v.split(",")}
+    return tuple(k for k in ALERT_KINDS if k in have)
+
+
+def _json_or_none(s: str | None):
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except ValueError:
+        return None
+
+
 def _decode_outlook_row(r: dict) -> dict:
     """Decode one raw outlook row in place: ISO strings back to datetimes,
     JSON columns back to Python (``path`` as a list, int-keyed ``probs``)."""
@@ -277,10 +424,16 @@ class Store:
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            # create the file owner-only before SQLite does (it then derives
+            # the -wal/-shm modes from it)
+            if not os.path.exists(self.path):
+                os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        if self.path != ":memory:":
+            _restrict_permissions(self.path)
         # NORMAL: commits append to the WAL without an fsync (only checkpoints
         # sync). The default FULL fsyncs EVERY commit - and the tracker commits
         # once per accepted frame, which capped ingest at ~150 frames/s on NVMe
@@ -403,6 +556,41 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def reader(self) -> "Store":
+        """A read-only Store on its own connection + lock, for the web UI's
+        GET endpoints. WAL readers never wait on the writer, so a slow
+        dashboard query (or a history-replay ``batch()`` holding the write
+        lock for seconds) can't stall ingest, and vice versa. It sees only
+        committed rows - :meth:`coalesce` commits once per ingest burst, i.e.
+        well under a second behind. An in-memory database can't be shared
+        across connections, so it returns ``self``. Writes through the reader
+        fail (``mode=ro``)."""
+        if self.path == ":memory:":
+            return self
+        return Store.open_readonly(self.path)
+
+    @classmethod
+    def open_readonly(cls, path: str | Path) -> "Store":
+        """A read-only Store on an existing database: no schema work, no
+        writes (``mode=ro``). For readers in other processes - the prediction
+        and outlook pool workers only read climatology - so a worker's start
+        can't write (``PRAGMA user_version``) and hit the busy timeout behind
+        a long ingest transaction, breaking its pool."""
+        if str(path) == ":memory:" or not Path(path).exists():
+            # nothing to share yet: an ordinary (empty, schema'd) store
+            return cls(path)
+        r = object.__new__(cls)
+        r.path = str(path)
+        r._lock = threading.RLock()
+        uri = Path(r.path).resolve().as_uri() + "?mode=ro"
+        r._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        r._conn.row_factory = sqlite3.Row
+        r._conn.execute("PRAGMA busy_timeout=5000")
+        r.on_change = None
+        r._batch_depth = 0
+        r._batch_names = set()
+        return r
 
     # ---- flights ----------------------------------------------------------
     def upsert_flight(self, row: dict) -> None:
@@ -622,14 +810,17 @@ class Store:
             return [dict(r) for r in cur.fetchall()]
 
     def latest_predictions_for_active(self) -> list[dict]:
-        """Newest prediction for each non-LANDED flight, in one query (for the map)."""
+        """Newest prediction for each non-LANDED flight, in one query (for the
+        map). Driven from the active flights (CROSS JOIN pins that loop order)
+        with one idx_pred_flight probe each - the old correlated MAX() scanned
+        every prediction ever stored, under the store lock, per map refresh."""
         with self._lock:
             cur = self._conn.execute(
-                "SELECT p.* FROM predictions p "
-                "JOIN flights f ON f.serial=p.serial AND f.launch_day=p.launch_day "
-                "WHERE f.state != 'LANDED' AND p.predicted_at = ("
-                "    SELECT MAX(p2.predicted_at) FROM predictions p2 "
-                "    WHERE p2.serial=p.serial AND p2.launch_day=p.launch_day)"
+                "SELECT p.* FROM flights f CROSS JOIN predictions p "
+                "ON p.rowid = (SELECT p2.rowid FROM predictions p2 "
+                "    WHERE p2.serial=f.serial AND p2.launch_day=f.launch_day "
+                "    ORDER BY p2.predicted_at DESC LIMIT 1) "
+                "WHERE f.state != 'LANDED'"
             )
             return [dict(r) for r in cur.fetchall()]
 
@@ -638,8 +829,8 @@ class Store:
         Each row's ``path`` is decoded to a list of ``[lat, lon, alt]``."""
         with self._lock:
             cur = self._conn.execute(
-                "SELECT pp.* FROM prediction_paths pp "
-                "JOIN flights f ON f.serial=pp.serial AND f.launch_day=pp.launch_day "
+                "SELECT pp.* FROM flights f CROSS JOIN prediction_paths pp "
+                "ON pp.serial=f.serial AND pp.launch_day=f.launch_day "
                 "WHERE f.state != 'LANDED'"
             )
             rows = cur.fetchall()
@@ -681,8 +872,8 @@ class Store:
         with self._lock:
             cur = self._conn.execute(
                 "SELECT tr.serial, tr.launch_day, tr.lat, tr.lon, tr.alt "
-                "FROM flight_track tr "
-                "JOIN flights f ON f.serial=tr.serial AND f.launch_day=tr.launch_day "
+                "FROM flights f CROSS JOIN flight_track tr "
+                "ON tr.serial=f.serial AND tr.launch_day=f.launch_day "
                 "WHERE f.state != 'LANDED' ORDER BY tr.serial, tr.launch_day, tr.t ASC"
             )
             rows = cur.fetchall()
@@ -731,6 +922,55 @@ class Store:
             )
             self._commit("accuracy", "alerts")
 
+    def rekey_flight_records(self, serial: str, old_day: date, new_day: date) -> None:
+        """Move a flight's alert de-dup rows and landing truth to a new
+        ``launch_day`` key. A history rebuild can shift the key to the true
+        launch date (a 00Z sonde launched at 23:15Z the day before but first
+        heard after midnight); left under the old key, the rebuilt flight's
+        get_alert() misses them and INBOUND/UPDATE pushes go out again. Rows
+        already present under the new key win (OR IGNORE + delete the rest)."""
+        if old_day == new_day:
+            return
+        old, new = old_day.isoformat(), new_day.isoformat()
+        with self._lock:
+            for table in ("alerts", "landings"):
+                self._conn.execute(
+                    f"UPDATE OR IGNORE {table} SET launch_day=? "
+                    "WHERE serial=? AND launch_day=?", (new, serial, old))
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE serial=? AND launch_day=?",
+                    (serial, old))
+            self._commit("alerts", "accuracy")
+
+    def prune_history(self, older_than: datetime, max_flights: int = 200) -> int:
+        """History retention: drop the per-flight time series (predictions,
+        flown track, predicted path, wind profile, descent samples, alert
+        records) of LANDED flights last heard before ``older_than``. The
+        flights and landings rows stay - they feed climatology and the map's
+        recent landings, and cost a few hundred bytes each. Bounded to
+        ``max_flights`` per call (and one short transaction) so a first run
+        against a years-old database doesn't hold the write lock for long;
+        returns how many flights were pruned, so callers can loop."""
+        cutoff = older_than.isoformat()
+        with self._lock:
+            # a flight with no predictions/track left is already pruned
+            victims = self._conn.execute(
+                "SELECT f.serial, f.launch_day FROM flights f "
+                "WHERE f.state = 'LANDED' AND f.last_seen < ? AND ("
+                "  EXISTS (SELECT 1 FROM predictions p WHERE p.serial=f.serial "
+                "          AND p.launch_day=f.launch_day) OR "
+                "  EXISTS (SELECT 1 FROM flight_track t WHERE t.serial=f.serial "
+                "          AND t.launch_day=f.launch_day)) LIMIT ?",
+                (cutoff, int(max_flights))).fetchall()
+            for serial, day in victims:
+                for table in _HISTORY_TABLES:
+                    self._conn.execute(
+                        f"DELETE FROM {table} WHERE serial=? AND launch_day=?",
+                        (serial, day))
+            if victims:
+                self._commit("accuracy", "alerts")
+        return len(victims)
+
     def get_landing(self, serial: str, launch_day: date) -> dict | None:
         with self._lock:
             cur = self._conn.execute(
@@ -774,11 +1014,13 @@ class Store:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO subscribers (name, lat, lon, radius_km, ntfy_server, "
-                "ntfy_topic, ntfy_token_ref, units, active, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "ntfy_topic, ntfy_token_ref, units, active, created_at, "
+                "alert_types, quiet_start, quiet_end, outlook_min_p) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (sub.name, sub.lat, sub.lon, sub.radius_km, sub.ntfy_server,
                  sub.ntfy_topic, sub.ntfy_token_ref, sub.units, int(sub.active),
-                 created.isoformat()),
+                 created.isoformat(), _alert_types_col(sub.alert_types),
+                 sub.quiet_start, sub.quiet_end, sub.outlook_min_p),
             )
             self._conn.commit()
             sid = int(cur.lastrowid)
@@ -816,9 +1058,12 @@ class Store:
         with self._lock:
             cur = self._conn.execute(
                 "UPDATE subscribers SET name=?, lat=?, lon=?, radius_km=?, "
-                "ntfy_server=?, ntfy_topic=?, ntfy_token_ref=?, units=?, active=? WHERE id=?",
+                "ntfy_server=?, ntfy_topic=?, ntfy_token_ref=?, units=?, active=?, "
+                "alert_types=?, quiet_start=?, quiet_end=?, outlook_min_p=? WHERE id=?",
                 (sub.name, sub.lat, sub.lon, sub.radius_km, sub.ntfy_server,
-                 sub.ntfy_topic, sub.ntfy_token_ref, sub.units, int(sub.active), sub.id),
+                 sub.ntfy_topic, sub.ntfy_token_ref, sub.units, int(sub.active),
+                 _alert_types_col(sub.alert_types), sub.quiet_start, sub.quiet_end,
+                 sub.outlook_min_p, sub.id),
             )
             self._conn.commit()
             changed = cur.rowcount > 0
@@ -828,6 +1073,8 @@ class Store:
     def delete_subscriber(self, sub_id: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM subscribers WHERE id=?", (sub_id,))
+            self._conn.execute("DELETE FROM outlook_digest WHERE subscriber_id=?",
+                               (sub_id,))
             self._conn.commit()
             changed = cur.rowcount > 0
         self._changed("subscribers")
@@ -840,6 +1087,9 @@ class Store:
             radius_km=r["radius_km"], ntfy_server=r["ntfy_server"],
             ntfy_topic=r["ntfy_topic"], ntfy_token_ref=r["ntfy_token_ref"],
             units=r["units"], active=bool(r["active"]), created_at=_dt(r["created_at"]),
+            alert_types=_alert_types_from_col(r["alert_types"]),
+            quiet_start=r["quiet_start"], quiet_end=r["quiet_end"],
+            outlook_min_p=r["outlook_min_p"],
         )
 
     # ---- alert de-dup ----------------------------------------
@@ -853,16 +1103,21 @@ class Store:
         land_lat: float | None,
         land_lon: float | None,
         sent_at: datetime,
+        detail: dict | None = None,
+        delivery: str | None = None,
     ) -> bool:
         """Insert an alert. Returns True if newly recorded, False if it was a
-        duplicate (same subscriber/serial/launch_day/type already sent)."""
+        duplicate (same subscriber/serial/launch_day/type already sent).
+        ``detail`` (OUTLOOK/AIRBORNE: site + launch + probability) is stored as
+        JSON; ``delivery`` starts the row's delivery status ("pending")."""
         with self._lock:
             cur = self._conn.execute(
                 "INSERT OR IGNORE INTO alerts (subscriber_id, serial, launch_day, "
-                "alert_type, distance_km, land_lat, land_lon, sent_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "alert_type, distance_km, land_lat, land_lon, sent_at, detail_json, "
+                "delivery) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (subscriber_id, serial, launch_day.isoformat(), alert_type.value,
-                 distance_km, land_lat, land_lon, _iso(sent_at)),
+                 distance_km, land_lat, land_lon, _iso(sent_at),
+                 json.dumps(detail) if detail is not None else None, delivery),
             )
             self._conn.commit()
             changed = cur.rowcount > 0
@@ -891,17 +1146,25 @@ class Store:
         land_lat: float | None,
         land_lon: float | None,
         sent_at: datetime,
+        detail: dict | None = None,
+        delivery: str | None = None,
     ) -> None:
-        """Insert or refresh an alert row (used for repeatable UPDATE alerts)."""
+        """Insert or refresh an alert row (used for repeatable UPDATE alerts).
+        A refresh resets the delivery status to ``delivery`` (the new push's)
+        and keeps the stored detail unless a new one is given."""
         with self._lock:
             self._conn.execute(
                 "INSERT INTO alerts (subscriber_id, serial, launch_day, alert_type, "
-                "distance_km, land_lat, land_lon, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "distance_km, land_lat, land_lon, sent_at, detail_json, delivery) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(subscriber_id, serial, launch_day, alert_type) DO UPDATE SET "
                 "distance_km=excluded.distance_km, land_lat=excluded.land_lat, "
-                "land_lon=excluded.land_lon, sent_at=excluded.sent_at",
+                "land_lon=excluded.land_lon, sent_at=excluded.sent_at, "
+                "detail_json=COALESCE(excluded.detail_json, detail_json), "
+                "delivery=excluded.delivery, delivery_detail=NULL, delivery_at=NULL",
                 (subscriber_id, serial, launch_day.isoformat(), alert_type.value,
-                 distance_km, land_lat, land_lon, _iso(sent_at)),
+                 distance_km, land_lat, land_lon, _iso(sent_at),
+                 json.dumps(detail) if detail is not None else None, delivery),
             )
             self._conn.commit()
         self._changed("alerts")
@@ -963,12 +1226,103 @@ class Store:
                 "ORDER BY a.sent_at DESC LIMIT ? OFFSET ?",
                 (int(limit), int(offset)),
             )
-            return [dict(r) for r in cur.fetchall()]
+            rows = [dict(r) for r in cur.fetchall()]
+        for r in rows:
+            # OUTLOOK/AIRBORNE rows name the launch they're about; the raw
+            # detail JSON stays internal
+            detail = _json_or_none(r.pop("detail_json", None)) or {}
+            r["site_name"] = detail.get("site_name") or detail.get("site_id")
+            r["launch_time"] = detail.get("launch_time")
+        return rows
 
     def count_alerts(self) -> int:
         """Total sent-alert rows - the unpaged size behind :meth:`recent_alerts`."""
         with self._lock:
             return self._conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+
+    def set_alert_delivery(self, keys: list[tuple], delivery: str,
+                           detail: str | None = None,
+                           at: datetime | None = None) -> int:
+        """Record the delivery outcome of the push behind alert rows ``keys``
+        (``(subscriber_id, serial, launch_day, alert_type)`` tuples - day as a
+        date or ISO string, type as AlertType or its value). Called from the
+        ntfy sender thread once retries settle; rings the alerts doorbell so
+        the dashboard shows it. Returns the number of rows updated."""
+        if not keys:
+            return 0
+        at = at or datetime.now(timezone.utc)
+        n = 0
+        with self._lock:
+            for sub_id, serial, day, atype in keys:
+                n += self._conn.execute(
+                    "UPDATE alerts SET delivery=?, delivery_detail=?, delivery_at=? "
+                    "WHERE subscriber_id=? AND serial=? AND launch_day=? "
+                    "AND alert_type=?",
+                    (delivery, detail, _iso(at), sub_id, serial,
+                     day.isoformat() if isinstance(day, date) else day,
+                     atype.value if isinstance(atype, AlertType) else atype),
+                ).rowcount
+            self._commit("alerts")
+        return n
+
+    def update_alert_detail(self, subscriber_id: int, serial: str,
+                            launch_day: date, alert_type: AlertType,
+                            detail: dict) -> None:
+        """Replace one alert row's detail JSON (e.g. an outlook launch's
+        probability as shown by the latest digest)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE alerts SET detail_json=? WHERE subscriber_id=? AND serial=? "
+                "AND launch_day=? AND alert_type=?",
+                (json.dumps(detail), subscriber_id, serial, launch_day.isoformat(),
+                 alert_type.value))
+            self._commit("alerts")
+
+    def outlook_alert_rows(self, launch_days: list[date]) -> list[dict]:
+        """OUTLOOK alert rows (any subscriber) for launches on ``launch_days``,
+        with their decoded ``detail`` - what AIRBORNE matching needs to tie a
+        live flight back to the outlook launch a location was warned about."""
+        if not launch_days:
+            return []
+        marks = ", ".join("?" for _ in launch_days)
+        with self._lock:
+            cur = self._conn.execute(
+                f"SELECT * FROM alerts WHERE alert_type='OUTLOOK' "
+                f"AND launch_day IN ({marks}) AND detail_json IS NOT NULL",
+                [d.isoformat() for d in launch_days])
+            rows = [dict(r) for r in cur.fetchall()]
+        for r in rows:
+            r["detail"] = _json_or_none(r.pop("detail_json")) or {}
+        return rows
+
+    # ---- outlook digest state (one evolving push per location) -------------
+    def get_outlook_digest(self, subscriber_id: int) -> dict | None:
+        """``{"items": {...}, "sent_at": datetime}`` of the last outlook digest
+        pushed to this location, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT items_json, sent_at FROM outlook_digest WHERE subscriber_id=?",
+                (subscriber_id,)).fetchone()
+        if row is None:
+            return None
+        return {"items": _json_or_none(row["items_json"]) or {},
+                "sent_at": _dt(row["sent_at"])}
+
+    def set_outlook_digest(self, subscriber_id: int, items: dict,
+                           sent_at: datetime) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO outlook_digest (subscriber_id, items_json, sent_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(subscriber_id) DO UPDATE SET "
+                "items_json=excluded.items_json, sent_at=excluded.sent_at",
+                (subscriber_id, json.dumps(items), _iso(sent_at)))
+            self._commit()
+
+    def delete_outlook_digest(self, subscriber_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM outlook_digest WHERE subscriber_id=?",
+                               (subscriber_id,))
+            self._commit()
 
     # ---- future-launch outlook ---------------------------------------------
     def replace_outlook(self, rows: list[dict]) -> None:
@@ -1092,37 +1446,111 @@ class Store:
         with self._lock:
             return self._conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
 
-    # ---- ntfy tokens --------------------------------------------------------
-    def set_ntfy_token(self, name: str, token: str) -> None:
-        """Save or replace the bearer token for ``name``."""
+    def list_usernames(self) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self._conn.execute(
+                "SELECT username FROM users ORDER BY id").fetchall()]
+
+    def set_user_password(self, username: str, password_hash: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET password_hash=? WHERE username=?",
+                (password_hash, username))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def create_session(self, sid: str, username: str, expires_at: datetime) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO ntfy_tokens (name, token, updated_at) VALUES (?, ?, ?) "
+                "INSERT INTO sessions (id, username, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (sid, username, _iso(datetime.now(timezone.utc)), _iso(expires_at)))
+            self._conn.commit()
+
+    def get_session(self, sid: str) -> dict | None:
+        """The live session row for ``sid`` (``username``, ``expires_at`` as a
+        datetime), or None if unknown or expired."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT username, expires_at FROM sessions WHERE id=?",
+                (sid,)).fetchone()
+        if row is None:
+            return None
+        expires = _dt(row["expires_at"])
+        if expires is None or expires <= datetime.now(timezone.utc):
+            return None
+        return {"username": row["username"], "expires_at": expires}
+
+    def delete_session(self, sid: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            self._conn.commit()
+
+    def delete_sessions(self, username: str | None = None,
+                        keep: str | None = None) -> int:
+        """Revoke every session (of ``username``, if given) except ``keep``."""
+        sql, args = "DELETE FROM sessions WHERE id != ?", [keep or ""]
+        if username is not None:
+            sql += " AND username=?"
+            args.append(username)
+        with self._lock:
+            cur = self._conn.execute(sql, args)
+            self._conn.commit()
+            return cur.rowcount
+
+    def prune_sessions(self) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM sessions WHERE expires_at <= ?",
+                (_iso(datetime.now(timezone.utc)),))
+            self._conn.commit()
+            return cur.rowcount
+
+    # ---- ntfy tokens --------------------------------------------------------
+    def set_ntfy_token(self, name: str, token: str, server: str) -> None:
+        """Save or replace the bearer token for ``name``, bound to ``server``
+        (stored as its origin - the only origin the token is ever sent to)."""
+        origin = ntfy_origin(server)
+        if origin is None:
+            raise ValueError(f"not a valid ntfy server URL: {server!r}")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO ntfy_tokens (name, token, updated_at, server) "
+                "VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(name) DO UPDATE SET token=excluded.token, "
-                "updated_at=excluded.updated_at",
-                (name, token, _iso(datetime.now(timezone.utc))),
+                "updated_at=excluded.updated_at, server=excluded.server",
+                (name, token, _iso(datetime.now(timezone.utc)), origin),
             )
             self._conn.commit()
         self._changed("tokens")
 
-    def get_ntfy_token(self, name: str) -> str | None:
-        """The token value - for the send path only, never for API responses."""
+    def get_ntfy_token(self, name: str) -> dict | None:
+        """``{"token", "server"}`` for ``name`` - for the send path only, never
+        for API responses. ``server`` is the bound origin (None = unbound
+        legacy token, which the send path refuses to attach)."""
         with self._lock:
             cur = self._conn.execute(
-                "SELECT token FROM ntfy_tokens WHERE name=?", (name,))
+                "SELECT token, server FROM ntfy_tokens WHERE name=?", (name,))
             row = cur.fetchone()
-        return row["token"] if row else None
+        return {"token": row["token"], "server": row["server"]} if row else None
+
+    def get_ntfy_token_server(self, name: str) -> str | None:
+        """The origin a saved token is bound to (no value), for validation."""
+        entry = self.get_ntfy_token(name)
+        return entry["server"] if entry else None
 
     def list_ntfy_tokens(self) -> list[dict]:
-        """Token metadata for the UI: name, a last-4 hint, when it was last set,
-        and how many subscribers reference it - never the value itself."""
+        """Token metadata for the UI: name, a last-4 hint, the bound server,
+        when it was last set, and how many subscribers reference it - never
+        the value itself."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT t.name, t.token, t.updated_at, "
+                "SELECT t.name, t.token, t.updated_at, t.server, "
                 "(SELECT COUNT(*) FROM subscribers s WHERE s.ntfy_token_ref = t.name) "
                 "AS refs FROM ntfy_tokens t ORDER BY t.name").fetchall()
         return [{"name": r["name"], "hint": "…" + r["token"][-4:],
-                 "updated_at": r["updated_at"], "refs": r["refs"]} for r in rows]
+                 "server": r["server"], "updated_at": r["updated_at"],
+                 "refs": r["refs"]} for r in rows]
 
     def delete_ntfy_token(self, name: str) -> bool:
         with self._lock:

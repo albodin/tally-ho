@@ -78,10 +78,39 @@ def locked(lock_path: str | Path):
         yield
         return
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            # e.g. ENOLCK on an NFS mount without a lock daemon: proceed
+            # unlocked rather than fail the decode the lock only dedups
+            _warn_no_lock(lock_path, exc)
         yield
     finally:
         os.close(fd)   # closing releases the flock
+
+
+_lock_warned = False
+
+
+def _warn_no_lock(lock_path, exc: OSError) -> None:
+    global _lock_warned
+    if not _lock_warned:
+        _lock_warned = True
+        log.warning("flock unavailable on %s (%s); array-store writes proceed "
+                    "unlocked - concurrent processes may decode the same file",
+                    lock_path, exc)
+
+
+def _fsync_path(path: Path) -> None:
+    """Flush a file's (or directory's) data to disk. Without it, a crash right
+    after the rename can leave a sidecar whose ``.npy`` pages never hit disk
+    (zero-filled on XFS/ext4 delayed allocation) - which then maps as
+    all-zero winds or terrain with no error at all."""
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def save_dir(dir_path: str | Path, arrays: dict[str, np.ndarray],
@@ -96,7 +125,10 @@ def save_dir(dir_path: str | Path, arrays: dict[str, np.ndarray],
         tmp.mkdir(parents=True)
         for name, arr in arrays.items():
             np.save(tmp / f"{name}.npy", np.ascontiguousarray(arr))
+            _fsync_path(tmp / f"{name}.npy")
         (tmp / _META).write_text(json.dumps({"version": _VERSION, **meta}))
+        _fsync_path(tmp / _META)
+        _fsync_path(tmp)
         shutil.rmtree(dir_path, ignore_errors=True)   # stale predecessor
         os.replace(tmp, dir_path)
         return True

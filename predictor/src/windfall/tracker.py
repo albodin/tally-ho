@@ -187,6 +187,10 @@ class Flight:
         )
 
 
+# Frames closer together than this are the same fix (see _is_glitch).
+_DUPLICATE_DT_S = 0.5
+
+
 class FlightTracker:
     def __init__(
         self,
@@ -223,7 +227,8 @@ class FlightTracker:
             key = (flight.serial, flight.launch_day)
             saved = self.store.load_profile(flight.serial, flight.launch_day)
             if saved is not None:
-                flight.profile = FlightProfile.from_json(saved)
+                flight.profile = FlightProfile.from_json(
+                    saved, gap_fill_m=self.cfg.profile.interior_gap_fill_m)
             else:
                 flight.profile = FlightProfile(bin_size_m=self.cfg.profile.bin_size_m, gap_fill_m=self.cfg.profile.interior_gap_fill_m)
             track = self.store.track_for(flight.serial, flight.launch_day)
@@ -389,8 +394,22 @@ class FlightTracker:
         if flight.last_lat is None or flight.last_lon is None or flight.last_t is None:
             return False
         dt = frame.t - flight.last_t
-        if dt <= 0.0:
-            return False    # duplicate/out-of-order; downstream already ignores it
+        if dt < 0.0:
+            # Out-of-order: nothing to measure a speed over. Not a teleport
+            # verdict - the live app's ReorderBuffer has already dropped late
+            # frames before they get here; a caller feeding the tracker
+            # directly must order its frames itself.
+            return False
+        if dt < _DUPLICATE_DT_S:
+            # The same GPS epoch again - another receiver's decode of a frame
+            # already applied (sondes fix at 1 Hz), its timestamp equal or a
+            # few ms off. Any position difference divided by ~0 s reads as a
+            # teleport at absurd speed and used to log "teleport frame
+            # rejected ... over 0.0 s" per extra receiver; it is a duplicate,
+            # so drop it quietly and leave the glitch streak alone.
+            log.debug("%s: duplicate fix %.3f s after the last one; ignored",
+                      flight.serial, dt)
+            return True
         h_mps = haversine_km(flight.last_lat, flight.last_lon,
                              frame.lat, frame.lon) * 1000.0 / dt
         v_mps = (abs(frame.alt - flight.last_alt) / dt
@@ -403,10 +422,31 @@ class FlightTracker:
             log.warning("%s: %d consecutive teleport frames - accepting the new "
                         "position as real", flight.serial, flight.glitch_count)
             flight.glitch_count = 0
+            self._reseed_after_teleport(flight, frame)
             return False
         log.info("%s: teleport frame rejected (%.0f m/s horizontal, %.0f m/s "
                  "vertical over %.1f s)", flight.serial, h_mps, v_mps, dt)
         return True
+
+    def _reseed_after_teleport(self, flight: Flight, frame: Frame) -> None:
+        """The gate conceded: the sonde is consistently somewhere its last
+        accepted fix says it can't be, so that fix - not the new one - was
+        wrong. Drop every anchor measured against it, or the very next frame
+        "falls" from the bad fix: the vertical-rate window and frame pair (a
+        fake steep descent), the burst counter, and the pre-burst rate history.
+        For a flight never seen to genuinely climb, the altitude anchors go
+        too - otherwise one corrupt *first* frame at 40 km leaves ``max_alt``
+        poisoned, a real ascent from 5 km reads as a 35 km drop, BURST fires
+        on a climbing sonde, and (no ``burst_alt``, since it never "ascended")
+        nothing can revert it. A flight that did climb keeps its apogee: that
+        history spans many gated frames, not one fix."""
+        flight.alt_window.clear()
+        flight.prev_frame = None
+        flight.neg_rate_count = 0
+        flight.ascent_rates.clear()
+        if not flight.ascended:
+            flight.max_alt = float("-inf")   # _apply_frame re-takes it from ``frame``
+            flight.first_alt = frame.alt
 
     def _resolve_flight(self, frame: Frame) -> tuple[Flight, list[TrackerEvent]]:
         key = self._active_key.get(frame.serial)
@@ -688,7 +728,7 @@ class FlightTracker:
     def _collect_descent(self, flight: Flight, frame: Frame, vrate) -> None:
         rho = None
         if frame.pressure is not None and frame.temp is not None:
-            rho = measured_density(frame.pressure, frame.temp)
+            rho = measured_density(frame.pressure, frame.temp, alt_m=frame.alt)
         if rho is None:
             rho = flight.profile.density(frame.alt)
         flight.descent_samples.append(

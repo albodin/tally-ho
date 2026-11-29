@@ -1,35 +1,103 @@
-/* Shared look for every tally-ho page: the palette + base controls.
-   Page-specific layout lives in dashboard.css (index) or a small inline
-   <style> block (setup). The dashboard JS reads these variables via cssVar(),
-   so a color is defined here exactly once. */
+/* Shared look for every tally-ho page: the palette, base controls, the top
+   bar and the accessibility plumbing (focus ring, skip link, touch targets).
+   Page layout lives in dashboard.css / locations.css / settings.css. The JS
+   reads these variables via cssVar(), so a color is defined here exactly once. */
 :root {
-  --bg:#0f1419; --panel:#1a212b; --line:#2b3543; --fg:#dbe4ee; --muted:#8b9bb0;
-  --accent:#4ea1ff; --warn:#ffb454; --ok:#7bd88f; --bad:#ff6b6b;
+  --bg:#0f1419; --panel:#1a212b; --panel-2:#202938; --line:#2b3543; --fg:#dbe4ee;
+  --muted:#8b9bb0; --accent:#4ea1ff; --warn:#ffb454; --ok:#7bd88f; --bad:#ff6b6b;
+  /* form-field edge: >= 3:1 against both --bg and --panel (WCAG 1.4.11) */
+  --field-line:#64748b; --field-bg:#0d1218;
+  --topbar-h:52px;
 }
 * { box-sizing: border-box; }
+/* `hidden` must always win - a component's own display:flex/grid would
+   otherwise override the UA rule (the settings save bar did exactly that) */
+[hidden] { display:none !important; }
+html { -webkit-text-size-adjust:100%; }
 body { margin:0; font:14px/1.45 system-ui,sans-serif; background:var(--bg); color:var(--fg); }
 a { color:var(--accent); text-decoration:none; }
 a:hover { text-decoration:underline; }
-label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
-input, select { background:#0d1218; border:1px solid var(--line); color:var(--fg);
-        border-radius:6px; padding:8px 9px; font:inherit; }
-/* a.btn renders a navigation link as a button (e.g. the header's Settings /
-   Dashboard links), so links and actions sitting side by side match. */
+code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.92em; }
+
+/* Form labels: stacked caption + control. Scoped to our own forms so the
+   rule can't leak into third-party widgets (it once turned Leaflet's layer
+   labels grey-on-white, 2.8:1). */
+form label, .field { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+input, select, textarea { background:var(--field-bg); border:1px solid var(--field-line); color:var(--fg);
+        border-radius:6px; padding:8px 9px; font:inherit; min-width:0; }
+input::placeholder { color:#7d8a9c; }
+input[type="checkbox"], input[type="radio"] { accent-color:var(--accent); width:16px; height:16px; }
+
+/* a.btn renders a navigation link as a button, so links and actions sitting
+   side by side match. */
 button, a.btn { background:var(--accent); color:#04121f; border:0; border-radius:6px;
          padding:9px 14px; font:inherit; font-weight:600; cursor:pointer;
-         display:inline-block; text-decoration:none; }
+         display:inline-flex; align-items:center; justify-content:center; gap:6px;
+         text-decoration:none; line-height:1.2; }
 a.btn:hover { text-decoration:none; }
 button.secondary, a.btn.secondary { background:var(--line); color:var(--fg); }
-button.danger { background:#3a2226; color:var(--bad); }
-button.tiny, a.btn.tiny { padding:3px 9px; font-size:12px; }
-button:disabled { opacity:.45; cursor:not-allowed; }
+button.secondary:hover, a.btn.secondary:hover { background:#36435a; }
+button.danger, a.btn.danger { background:#3a2226; color:var(--bad); }
+button.danger:hover { background:#4a2a30; }
+button.ghost { background:transparent; color:var(--accent); padding:4px 6px; }
+button.ghost:hover { background:rgba(78,161,255,.1); }
+button.tiny, a.btn.tiny { padding:4px 10px; font-size:12px; }
+button:disabled { opacity:.5; cursor:not-allowed; }
 
-/* Status/error box (#status on the dashboard, #err on login, #msg on setup):
-   hidden until it gets .ok or .err. */
+/* One visible focus ring for keyboard users everywhere. */
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset:0; border-color:var(--accent); }
+
+/* Coarse pointers (phones/tablets): every control at least 44px tall. */
+@media (pointer:coarse) {
+  button, a.btn, select, input:not([type="checkbox"]):not([type="radio"]) { min-height:44px; }
+  button.tiny, a.btn.tiny { min-height:40px; padding:6px 12px; }
+  input[type="checkbox"], input[type="radio"] { width:22px; height:22px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration:.01ms !important; transition-duration:.01ms !important;
+                           scroll-behavior:auto !important; }
+}
+
+.sr-only { position:absolute !important; width:1px; height:1px; padding:0; margin:-1px;
+           overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; border:0; }
+.skip-link { position:absolute; left:8px; top:-60px; z-index:2000; background:var(--accent);
+             color:#04121f; padding:8px 12px; border-radius:6px; font-weight:600; }
+.skip-link:focus { top:8px; }
+
+.muted { color:var(--muted); }
+
+/* ---- top bar (every signed-in page) ------------------------------------ */
+.topbar { height:var(--topbar-h); padding:0 16px; border-bottom:1px solid var(--line);
+          display:flex; align-items:center; gap:18px; background:var(--bg); position:relative; z-index:1100; }
+.topbar h1 { font-size:17px; margin:0; white-space:nowrap; }
+.topbar nav { display:flex; gap:2px; min-width:0; overflow-x:auto; scrollbar-width:none; }
+.topbar nav a { color:var(--muted); padding:6px 10px; border-radius:6px; white-space:nowrap; font-weight:500; }
+.topbar nav a:hover { color:var(--fg); background:var(--panel); text-decoration:none; }
+.topbar nav a[aria-current="page"] { color:var(--fg); background:var(--panel-2); }
+.topbar .spacer { flex:1; }
+.topbar .meta { color:var(--muted); font-size:12px; white-space:nowrap; }
+/* live-update link state (events.js): only ever shown while the stream is down */
+.topbar .conn { font-size:11px; font-weight:600; padding:2px 8px; border-radius:10px;
+                background:#4a3a1e; color:var(--warn); white-space:nowrap; }
+.topbar .conn.down { background:#3a2226; color:var(--bad); }
+@media (max-width:640px) {
+  .topbar { gap:8px; padding:0 10px; }
+  .topbar .meta { display:none; }
+  .topbar h1 .word { display:none; }
+}
+
+/* Status/error box: hidden until it gets .ok or .err. */
 .notice { display:none; padding:8px 10px; border-radius:6px; font-size:13px;
           background:#3a2226; color:var(--bad); border:1px solid #5a2f33; }
 .notice.err { display:block; }
 .notice.ok { display:block; background:#1d3326; color:var(--ok); border-color:#2f5a3c; }
+
+/* State pills (flights) + generic chips */
+.pill { padding:1px 7px; border-radius:10px; font-size:11px; font-weight:600; white-space:nowrap; display:inline-block; }
+.ASCENT{background:#23405f;color:#bcdcff}.FLOAT{background:#3a3357;color:#d5c9ff}
+.DESCENT{background:#5a4020;color:#ffd9a8}.LANDED{background:#244a30;color:#bff0c9}
 
 /* Centered card form (login + setup); --card-w widens the setup wizard. */
 body.centered { min-height:100vh; display:flex; align-items:center;
@@ -38,3 +106,5 @@ form.card { background:var(--panel); border:1px solid var(--line); border-radius
             padding:26px 28px; width:min(var(--card-w, 340px), 92vw);
             display:flex; flex-direction:column; gap:12px; }
 form.card h1 { font-size:20px; margin:0; }
+.topbar button { white-space:nowrap; }
+@media (max-width:640px) { .topbar .nav-long { display:none; } }

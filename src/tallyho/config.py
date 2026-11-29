@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, fields
 from datetime import timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -56,6 +57,18 @@ class IngestConfig:
     # with its real fate - a landing during the downtime becomes a real LANDED
     # with ground truth - instead of a timeout expiry hours later.
     backfill_silent_seconds: float = 300.0
+    # SondeHub returns everything it has for a serial, and serials get reused
+    # (a recovered sonde relaunched): fetched history is cut at the last
+    # silence longer than this, so an older flight can't be glued onto today's.
+    backfill_max_gap_hours: float = 6.0
+    # Frames stamped further than this into the future are dropped at ingest:
+    # a bad uploader clock would otherwise pin the reorder buffer and leave a
+    # flight that never times out. Sonde clocks run seconds ahead, not minutes.
+    max_future_seconds: float = 300.0
+    # Reconnect when the connected stream delivers nothing for this long (0 =
+    # never). The global firehose is never quiet, so silence means a wedged
+    # connection that the MQTT client would otherwise sit on indefinitely.
+    stall_reconnect_seconds: float = 120.0
 
 
 @dataclass(slots=True)
@@ -65,8 +78,10 @@ class ROIConfig:
 
 @dataclass(slots=True)
 class NotifyConfig:
-    map_url_template: str = "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=13/{lat}/{lon}"
-    track_url_template: str = "https://sondehub.org/{serial}"
+    # Where tapping a push goes: {lat}/{lon} = the (predicted) landing, {zoom}
+    # = 13 for live flights, 9 for an outlook forecast (optional placeholder).
+    map_url_template: str = "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map={zoom}/{lat}/{lon}"
+    track_url_template: str = "https://sondehub.org/{serial}"   # "Open track" button
     update_move_km: float = 5.0           # UPDATE alert if landing moves > this
     update_throttle_seconds: float = 600.0  # >=1 per 10 min per flight/sub
     request_timeout_seconds: float = 10.0
@@ -86,6 +101,14 @@ class OutlookConfig:
     refresh_hours: float = 6.0            # recompute at least this often
     notify_lead_hours: float = 48.0       # alert only inside this window
     notify_probability: float = 0.15      # alert when this member fraction lands inside
+    # The outlook push is one evolving digest per location; it is re-sent only
+    # when a launch's chance moves by at least notify_change, a launch newly
+    # qualifies or drops out, or one "firms up" (inside notify_firm_hours at
+    # notify_firm_probability or more - that push uses default priority, the
+    # rest are silent).
+    notify_change: float = 0.2
+    notify_firm_hours: float = 12.0
+    notify_firm_probability: float = 0.5
     wind_sigma_scale: float = 1.0         # widen ensemble wind spread for long leads
     # Parallel launch simulations per refresh (0 = auto: half the cores capped
     # at 4, like predict.workers). The pool threads renice themselves, so more
@@ -151,6 +174,10 @@ class WebConfig:
     enabled: bool = True   # serve the dashboard in-process from `tallyho run`
     host: str = "127.0.0.1"
     port: int = 8080
+    # Mark the session cookie Secure (sent over HTTPS only). Turn on when the
+    # dashboard is served through a TLS reverse proxy; leave off for plain
+    # http:// on a LAN, or the browser will never send the cookie back.
+    secure_cookies: bool = False
 
 
 @dataclass(slots=True)
@@ -162,6 +189,10 @@ class Config(engine_config.Config):
     health_stale_seconds: float = 120.0   # healthcheck: last frame must be newer
     tick_seconds: float = 15.0            # maintenance cadence (timeouts, heartbeat)
     subscriber_reload_seconds: float = 300.0  # re-read subscribers/ROI cadence
+    # Delete finished flights' time series (prediction history, flown track,
+    # predicted path, alert records) once they're older than this many days;
+    # flight and landing summaries are kept for climatology. 0 = keep forever.
+    history_retention_days: float = 0.0
     # IANA timezone for human-facing times (dashboard clock + ntfy ETAs). Empty
     # means "auto": honor the standard ``TZ`` env var (set via docker-compose),
     # else UTC. See :func:`display_tz_name`.
@@ -182,7 +213,29 @@ def load_config(path: str | Path | None = None) -> Config:
     ``TALLYHO_<KEY>`` (e.g. ``TALLYHO_DB_PATH``). Engine sections are
     addressed exactly like the app's own.
     """
-    return engine_config.load_config(path, cls=Config, env_prefix="TALLYHO_")
+    cfg = engine_config.load_config(path, cls=Config, env_prefix="TALLYHO_")
+    _check_colors(cfg)
+    return cfg
+
+
+_HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def _check_colors(cfg: Config) -> None:
+    """Map colors reach the dashboard's marker HTML and get alpha suffixes
+    appended, so only ``#rrggbb`` is safe. The settings editor enforces that;
+    a hand-edited file or env override doesn't - fall back to the default."""
+    defaults = ColorsConfig()
+    for f in fields(ColorsConfig):
+        if f.name.endswith("_opacity"):
+            continue
+        value = getattr(cfg.colors, f.name)
+        if not (isinstance(value, str) and _HEX_COLOR.fullmatch(value)):
+            log.warning("colors.%s = %r is not a #rrggbb color; using %s",
+                        f.name, value, getattr(defaults, f.name))
+            setattr(cfg.colors, f.name, getattr(defaults, f.name))
+        else:
+            setattr(cfg.colors, f.name, value.lower())
 
 
 def display_tz_name(cfg: Config | None = None) -> str:

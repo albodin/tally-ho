@@ -172,6 +172,16 @@ class HerbieHRRRSource(_CubeCache, GFSWindSource):
     _CUBE_CACHE_MAX = 6
     _ABSENT_MAX = 4096       # (file, bucket) marks are just dict keys
 
+    def _cube_budget_bytes(self) -> float:
+        return max(0.0, self.cfg.hrrr.cube_cache_mb) * 1e6
+
+    def _cube_hard_limit_bytes(self) -> float:
+        # HRRR cubes are per (file, ~1° bucket), so at the 00/12Z launch peak
+        # every flight in a wide ROI holds its own pair "in use" and the hold
+        # window alone would let the set grow without bound. Twice the budget
+        # caps it while still giving an undersized budget some slack.
+        return 2.0 * self._cube_budget_bytes()
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.path = Path(cfg.hrrr.path)
@@ -279,12 +289,12 @@ class HerbieHRRRSource(_CubeCache, GFSWindSource):
                     grids[short], grid = got
                     proj = proj or grid.proj
                 cube = assemble_cube(info.valid_time, proj=proj, **grids)
-            if cube is None:
-                log.warning("HRRR file %s has no usable wind levels", info.path)
-            return cube
-        except Exception:
-            log.exception("failed to load HRRR cube from %s", info.path)
-            return None
+        except Exception as exc:
+            # transient-absent in the cache (see _CubeCache._cached_cube)
+            raise RuntimeError(f"failed to load HRRR cube from {info.path}") from exc
+        if cube is None:
+            log.warning("HRRR file %s has no usable wind levels", info.path)
+        return cube
 
     def _read_var(self, xr, path: str, short: str, lat: float, lon: float):  # pragma: no cover - needs GRIB
         """One variable's (level, y, x) window around (lat, lon), plus the
@@ -412,6 +422,7 @@ def download_hrrr_cycle(
     fxx: list[int] | None = None,
     levels: str | None = None,
     run_date: datetime | None = None,
+    should_stop=None,
 ) -> list:
     """Download one HRRR cycle's pressure-level winds into ``cfg.hrrr.path`` via
     Herbie. No spatial subsetting exists at download time (byte ranges are
@@ -419,7 +430,8 @@ def download_hrrr_cycle(
     windows them at load. ``run_date`` pins a historical cycle (NOAA's AWS
     archive keeps HRRR back to 2014) for lookahead-free backtests. Latest-mode
     downloads prune cycles older than ``hrrr.keep_hours`` afterwards; pinned
-    downloads never prune."""
+    downloads never prune. ``should_stop()`` is polled before each forecast
+    hour, like :func:`~windfall.gfs.download_gfs_cycle`'s."""
     pinned = run_date is not None
     fxx = cfg.hrrr.download_fxx if fxx is None else fxx
     levels = cfg.hrrr.download_levels if levels is None else levels
@@ -449,6 +461,9 @@ def download_hrrr_cycle(
 
     out = []
     for fh in fxx:  # pragma: no cover - needs network + herbie
+        if should_stop is not None and should_stop():
+            log.info("HRRR download stopped early (%d of %d files)", len(out), len(fxx))
+            return out    # partial cycle: skip the prune
         try:
             # staged + promoted like download_gfs_cycle: readers never see a
             # file Herbie is still streaming byte ranges into

@@ -2,7 +2,8 @@
 
 import pytest
 
-from tallyho.auth import LoginLimiter, hash_password, verify_password
+from tallyho.auth import (SESSION_COOKIE, LoginLimiter, hash_password,
+                          make_setup_code, setup_code_matches, verify_password)
 
 
 # ---- password hashing ------------------------------------------------------
@@ -44,6 +45,49 @@ def test_limiter_is_per_key():
     lim.record_failure("a")
     assert lim.retry_after("a") > 0
     assert lim.retry_after("b") == 0.0
+
+
+def test_limiter_lockout_escalates_and_caps():
+    now = [0.0]
+    lim = LoginLimiter(max_fails=2, lockout_seconds=10.0, max_lockout_seconds=35.0,
+                       clock=lambda: now[0])
+    waits = []
+    for _ in range(4):
+        for _ in range(2):
+            lim.record_failure("k")
+        waits.append(lim.retry_after("k"))
+        now[0] += 1000.0
+    assert waits == [10.0, 20.0, 35.0, 35.0]
+
+
+def test_limiter_counts_in_flight_attempts():
+    """A burst of parallel guesses can't all slip past the check before the
+    first failure is recorded."""
+    lim = LoginLimiter(max_fails=3, lockout_seconds=30.0, clock=lambda: 0.0)
+    assert [lim.begin("k") == 0 for _ in range(5)] == [True, True, True, False, False]
+    for _ in range(3):
+        lim.finish("k", ok=False)
+    assert lim.begin("k") > 0
+
+
+def test_limiter_overflow_evicts_oldest_not_everyone():
+    lim = LoginLimiter(max_fails=1, lockout_seconds=30.0, max_clients=3,
+                       clock=lambda: 0.0)
+    lim.record_failure("attacker")
+    for k in ("a", "b"):
+        lim.record_failure(k)
+    lim.record_failure("attacker")        # touched again: now the newest
+    lim.record_failure("c")               # overflow evicts "a", the oldest
+    assert lim.retry_after("attacker") > 0
+    assert lim.retry_after("a") == 0.0
+
+
+def test_setup_code_shape_and_matching():
+    code = make_setup_code()
+    assert len(code) == 14 and code.count("-") == 2
+    assert setup_code_matches(code, code)
+    assert setup_code_matches(" " + code.lower().replace("-", "") + " ", code)
+    assert not setup_code_matches("AAAA-AAAA-AAAA", code)
 
 
 # ---- session guard (needs the api extra) -----------------------------------
@@ -121,5 +165,118 @@ def test_session_survives_app_restart(store):
     c1.post("/api/login", json={"username": "admin", "password": PASSWORD})
 
     c2 = TestClient(create_app(Config(), store))
-    c2.cookies.set("session", c1.cookies.get("session"))
+    c2.cookies.set(SESSION_COOKIE, c1.cookies.get(SESSION_COOKIE))
     assert c2.get("/api/flights").status_code == 200
+
+
+def test_cookie_has_app_specific_name(client):
+    client.post("/api/login", json={"username": "admin", "password": PASSWORD})
+    assert client.cookies.get(SESSION_COOKIE)
+    assert client.cookies.get("session") is None   # never Starlette's shared default
+
+
+def test_logout_revokes_a_copied_cookie(store):
+    """The cookie only carries a session id: logging out deletes the row, so a
+    copy of the cookie (stolen, or another tab) stops working too."""
+    c1 = TestClient(create_app(Config(), store))
+    c1.post("/api/login", json={"username": "admin", "password": PASSWORD})
+    thief = TestClient(create_app(Config(), store))
+    thief.cookies.set(SESSION_COOKIE, c1.cookies.get(SESSION_COOKIE))
+    assert thief.get("/api/flights").status_code == 200
+    c1.post("/api/logout")
+    # a fresh app (no warm cache) sees the revocation in the DB
+    late = TestClient(create_app(Config(), store))
+    late.cookies.set(SESSION_COOKIE, thief.cookies.get(SESSION_COOKIE))
+    assert late.get("/api/flights").status_code == 401
+
+
+def test_signed_cookie_without_session_row_is_rejected(store):
+    """A validly signed cookie from the old scheme ({"user": ...}, no sid) - or
+    one whose row expired - doesn't authenticate."""
+    from itsdangerous import TimestampSigner
+    import base64
+    import json
+
+    from tallyho.auth import session_secret
+
+    signer = TimestampSigner(session_secret(store))
+    forged = signer.sign(base64.b64encode(json.dumps({"user": "admin"}).encode())).decode()
+    c = TestClient(create_app(Config(), store))
+    c.cookies.set(SESSION_COOKIE, forged)
+    assert c.get("/api/flights").status_code == 401
+
+
+def test_change_password_signs_out_other_sessions(store):
+    me = TestClient(create_app(Config(), store))
+    other = TestClient(create_app(Config(), store))
+    for c in (me, other):
+        c.post("/api/login", json={"username": "admin", "password": PASSWORD})
+    r = me.post("/api/password", json={"current_password": "wrong-wrong",
+                                       "new_password": "a-new-password"})
+    assert r.status_code == 401
+    r = me.post("/api/password", json={"current_password": PASSWORD,
+                                       "new_password": "short"})
+    assert r.status_code == 422
+    r = me.post("/api/password", json={"current_password": PASSWORD,
+                                       "new_password": "a-new-password"})
+    assert r.status_code == 200
+    assert me.get("/api/flights").status_code == 200        # this browser stays in
+    fresh = TestClient(create_app(Config(), store))          # no warm cache
+    fresh.cookies.set(SESSION_COOKIE, other.cookies.get(SESSION_COOKIE))
+    assert fresh.get("/api/flights").status_code == 401       # the other is out
+    assert fresh.post("/api/login", json={"username": "admin",
+                                          "password": "a-new-password"}).status_code == 200
+
+
+def test_change_password_needs_a_session(client):
+    r = client.post("/api/password", json={"current_password": PASSWORD,
+                                           "new_password": "a-new-password"})
+    assert r.status_code == 401
+
+
+# ---- cross-site guard + security headers ------------------------------------
+def test_cross_site_state_change_refused(client):
+    client.post("/api/login", json={"username": "admin", "password": PASSWORD})
+    for headers in ({"Sec-Fetch-Site": "same-site"},     # another port, same host
+                    {"Sec-Fetch-Site": "cross-site"},
+                    {"Origin": "http://evil.example"}):
+        r = client.post("/api/restart", headers=headers)
+        assert r.status_code == 403, headers
+    # GETs are never refused (they change nothing)
+    assert client.get("/api/flights",
+                      headers={"Sec-Fetch-Site": "cross-site"}).status_code == 200
+
+
+def test_same_origin_state_change_allowed(client):
+    ok = client.post("/api/login", headers={"Sec-Fetch-Site": "same-origin"},
+                     json={"username": "admin", "password": PASSWORD})
+    assert ok.status_code == 200
+    # older browsers: Origin matching Host (scheme-agnostic, for TLS proxies)
+    r = client.post("/api/logout", headers={"Origin": "https://testserver"})
+    assert r.status_code == 200
+
+
+def test_security_headers_on_every_response(client):
+    for path in ("/login", "/api/flights", "/"):
+        r = client.get(path, follow_redirects=False)
+        assert "frame-ancestors 'none'" in r.headers["content-security-policy"], path
+        assert "script-src 'self'" in r.headers["content-security-policy"]
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["referrer-policy"] == "no-referrer"
+        assert r.headers["x-frame-options"] == "DENY"
+
+
+def test_secure_cookie_flag_follows_config(store):
+    cfg = Config()
+    cfg.web.secure_cookies = True
+    r = TestClient(create_app(cfg, store)).post(
+        "/api/login", json={"username": "admin", "password": PASSWORD})
+    assert "secure" in r.headers["set-cookie"].lower()
+    r = TestClient(create_app(Config(), store)).post(
+        "/api/login", json={"username": "admin", "password": PASSWORD})
+    assert "secure" not in r.headers["set-cookie"].lower()
+
+
+def test_oversized_password_rejected_before_hashing(client):
+    r = client.post("/api/login", json={"username": "admin", "password": "x" * 5000})
+    assert r.status_code == 422

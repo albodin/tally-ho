@@ -126,3 +126,113 @@ def test_processor_evict_idle_releases_tail(flight):
     proc.evict_idle(900.0)
     assert len(received) == 5      # tail processed, not lost
     assert proc.buffer._serials == {}
+
+
+# ---- hostile input never takes the loop down ---------------------------------
+def _raw(**over):
+    msg = {"serial": "S1234567", "lat": 45.0, "lon": 7.0, "alt": 1000.0,
+           "datetime": "2026-06-07T12:00:00Z"}
+    msg.update(over)
+    return msg
+
+
+@pytest.mark.parametrize("msg", [
+    _raw(datetime="0001-01-01T00:00:00+01:00"),      # OverflowError in astimezone
+    _raw(datetime="9999-12-31T23:59:59-05:00"),
+    _raw(alt=10 ** 400),                              # float() of a huge int overflows
+    _raw(lat=float("nan")),
+    _raw(serial="X; view, Pay, https://evil"),       # header/action injection attempt
+    _raw(serial="../../etc/passwd"),
+    ["not", "a", "dict"],
+    None,
+])
+def test_handle_raw_never_raises(msg):
+    proc = TelemetryProcessor(IngestConfig(), on_frames=lambda fs: None)
+    proc.handle_raw(msg)
+    assert proc.rejected == 1 and proc.parsed == 0
+
+
+def test_handle_raw_survives_a_failing_downstream(caplog):
+    def boom(frames):
+        raise RuntimeError("downstream bug")
+
+    proc = TelemetryProcessor(IngestConfig(reorder_hold_seconds=0.0), on_frames=boom)
+    with caplog.at_level(logging.ERROR):
+        for k in range(3):
+            proc.handle_raw(_raw(datetime=f"2026-06-07T12:00:0{k}Z"))
+    assert proc.rejected >= 1
+    # rate-limited: one traceback, not one per frame
+    assert sum("telemetry handling failed" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_future_dated_frames_are_dropped():
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 6, 7, 12, 0, tzinfo=timezone.utc).timestamp()
+    got = []
+    proc = TelemetryProcessor(IngestConfig(reorder_hold_seconds=0.0),
+                              on_frames=got.extend, clock=lambda: now)
+    proc.handle_raw(_raw(datetime="2026-06-07T12:00:10Z"))       # clock skew: fine
+    proc.handle_raw(_raw(datetime="2026-06-08T12:00:00Z"))       # a day ahead: dropped
+    proc.flush()
+    assert proc.future_rejected == 1
+    assert [f.dt.day for f in got] == [7]
+
+
+def test_prefilter_overflowing_coordinates_pass_to_the_parser():
+    """A 400-digit JSON integer makes float() raise OverflowError; on the MQTT
+    thread that would kill paho's loop. Pass it on - the parser rejects it."""
+    box = BBox(44.0, 46.0, 6.0, 8.0)
+    assert raw_in_scope({"serial": "X", "lat": 10 ** 400, "lon": 7.0}, box, frozenset())
+
+
+def test_stream_callback_never_raises_and_tracks_liveness():
+    from tallyho.ingest import SondeHubStream
+
+    got = []
+    now = [100.0]
+    stream = SondeHubStream(got.append, IngestConfig(stall_reconnect_seconds=60.0),
+                            clock=lambda: now[0])
+    assert not stream.stalled()                   # not connected yet
+    stream._on_message(b'{"serial": "A"}')
+    stream._on_message(b"\xff not json")           # non-JSON payload: swallowed
+    stream._on_message(b"[1, 2")
+    assert got == [{"serial": "A"}]
+    assert stream.last_message_at == 100.0
+    now[0] = 150.0
+    assert not stream.stalled()
+    now[0] = 161.0
+    assert stream.stalled()
+    stream.cfg.stall_reconnect_seconds = 0.0      # 0 = never
+    assert not stream.stalled()
+
+    def bad_consumer(msg):
+        raise RuntimeError("consumer bug")
+
+    SondeHubStream(bad_consumer, IngestConfig())._on_message(b"{}")   # no raise
+
+
+def test_stream_sets_up_tls_without_paho_tls_set(monkeypatch):
+    """paho 1.x's tls_set() reads ssl.PROTOCOL_TLSv1_2, which Python 3.15
+    removed - connecting must not go through it."""
+    pytest.importorskip("sondehub")
+    import ssl
+
+    import paho.mqtt.client as mqtt
+
+    from tallyho.ingest import _stream_class
+
+    def tls_set(self, *a, **kw):
+        raise AttributeError("module 'ssl' has no attribute 'PROTOCOL_TLSv1_2'")
+
+    connects = []
+    monkeypatch.setattr(mqtt.Client, "tls_set", tls_set)
+    monkeypatch.setattr(mqtt.Client, "connect",
+                        lambda self, host, port, keepalive: connects.append((host, port)))
+    cls = _stream_class()
+    monkeypatch.setattr(cls, "get_url", lambda self: "wss://broker.example/mqtt?sig=1")
+    stream = cls(on_message=lambda p: None, auto_start_loop=False, asJson=True)
+    stream.ws_connect()                    # the reconnect path reuses the context
+    ctx = stream.mqttc._ssl_context
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    assert connects == [("broker.example", 443)] * 2

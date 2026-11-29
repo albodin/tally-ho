@@ -7,9 +7,10 @@
   <link rel="stylesheet" href="/static/theme.css" />
 </head>
 <body class="centered">
+  <main>
   <form id="f" class="card">
-    <h1>🎈 tally-ho</h1>
-    <div id="err" class="notice"></div>
+    <h1><span aria-hidden="true">🎈</span> tally-ho</h1>
+    <div id="err" class="notice" role="alert"></div>
     <label>Username
       <input id="username" autocomplete="username" required autofocus />
     </label>
@@ -18,32 +19,7 @@
     </label>
     <button id="go" type="submit">Sign in</button>
   </form>
-  <script>
-    const $ = (id) => document.getElementById(id);
-    const err = (text) => {
-      $("err").textContent = text;
-      $("err").className = "notice" + (text ? " err" : "");
-    };
-    $("f").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      $("go").disabled = true;
-      err("");
-      try {
-        const r = await fetch("/api/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username: $("username").value.trim(),
-                                 password: $("password").value }),
-        });
-        if (r.ok) { location.href = "/"; return; }
-        let detail = r.statusText;
-        try { detail = (await r.json()).detail || detail; } catch {}
-        err(detail);
-      } catch (e2) {
-        err("server unreachable - " + e2.message);
-      }
-      $("go").disabled = false;
-    });
-  </script>
+  </main>
+  <script type="module" src="/static/js/login.js"></script>
 </body>
 </html>

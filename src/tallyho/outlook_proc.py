@@ -72,7 +72,7 @@ def init_worker(cfg) -> None:
     _SOURCE = HerbieGFSSource(cfg, path=cfg.outlook.gfs_path or cfg.gfs.path,
                               product=cfg.outlook.gfs_product)
     _GROUND = ReloadableGround(cfg.dem)
-    _CLIMATOLOGY = Climatology(Store(cfg.db_path))
+    _CLIMATOLOGY = Climatology(Store.open_readonly(cfg.db_path))
     # Hand the DEM's rasterio handles back before the interpreter tears itself
     # down: left to finalization they raise where nothing can print the error,
     # and each worker signs off with bare "Error in sys.excepthook" pairs.

@@ -445,7 +445,14 @@ class HRRRConfig:
     download_fxx: list = field(default_factory=lambda: [0, 1, 2, 3])
     download_levels: str = r":(?:UGRD|VGRD|HGT|TMP):\d+(?:\.\d+)? mb:"
     publication_latency_hours: float = 1.0   # HRRR publishes ~50 min after the hour
-    keep_hours: float = 0.0   # live-download cache pruning; 0 = off (see GFSConfig)
+    # Live-download cache pruning (see GFSConfig). On by default, unlike GFS:
+    # full-CONUS files are ~0.5 GB per hourly cycle, so an unpruned live cache
+    # grows ~12 GB/day; pinned (backtest) downloads never prune. 0 disables.
+    keep_hours: float = 24.0
+    # Memory budget for decoded HRRR window cubes (~50-100 MB each). Unlike
+    # GFS's shared global cubes these are per flight area, so the resident
+    # set is also hard-capped at twice this, active flights or not.
+    cube_cache_mb: float = 1024.0
 
 
 @dataclass(slots=True)
@@ -482,6 +489,8 @@ def split_worker_budgets(cfg: Any, workers: int) -> Any:
                                 max(256.0, cfg.gfs.cube_cache_mb / n))
     out.dem.tile_cache_mb = min(cfg.dem.tile_cache_mb,
                                 max(64.0, cfg.dem.tile_cache_mb / n))
+    out.hrrr.cube_cache_mb = min(cfg.hrrr.cube_cache_mb,
+                                 max(128.0, cfg.hrrr.cube_cache_mb / n))
     return out
 
 
@@ -512,7 +521,81 @@ def load_config(path: str | Path | None = None, *, cls: type = Config,
             with p.open("rb") as fh:
                 _apply(cfg, tomllib.load(fh))
     apply_env(cfg, env_prefix)
+    problems = validate_config(cfg)
+    if problems:
+        raise ValueError("invalid config: " + "; ".join(problems))
     return cfg
+
+
+# (section, key) -> (lower bound, inclusive?) for knobs where a value at or
+# past the bound is nonsense rather than a tuning choice: a zero step size
+# spins an integrator through its whole iteration budget per member, a zero
+# e-folding distance divides by zero, a negative cache budget or member count
+# means nothing. Deliberately sparse - ranges that are merely *unusual* stay
+# the operator's call.
+_LOWER_BOUNDS: dict[tuple[str, str], tuple[float, bool]] = {
+    ("integrator", "dt_seconds"): (0.0, False),
+    ("integrator", "max_iterations"): (0.0, False),
+    ("integrator", "max_sim_seconds"): (0.0, False),
+    ("ensemble", "dt_seconds"): (0.0, False),
+    ("ensemble", "n_members"): (0.0, True),
+    ("ensemble", "n_members_preburst"): (0.0, True),
+    ("profile", "bin_size_m"): (0.0, False),
+    ("profile", "min_dt_seconds"): (0.0, True),
+    ("profile", "gfs_blend_distance_km"): (0.0, False),
+    ("profile", "gfs_blend_age_s"): (0.0, False),
+    ("tracker", "vrate_window_seconds"): (0.0, False),
+    ("tracker", "burst_consecutive"): (1.0, True),
+    ("tracker", "glitch_horizontal_mps"): (0.0, False),
+    ("tracker", "glitch_vertical_mps"): (0.0, False),
+    ("descent", "b_min"): (0.0, False),
+    ("gfs", "window_deg"): (0.0, False),
+    ("gfs", "cube_cache_mb"): (0.0, True),
+    ("gfs", "keep_hours"): (0.0, True),
+    ("hrrr", "window_deg"): (0.0, False),
+    ("hrrr", "cube_cache_mb"): (0.0, True),
+    ("hrrr", "keep_hours"): (0.0, True),
+    ("dem", "tile_cache_mb"): (0.0, True),
+}
+
+
+def validate_config(cfg: Any) -> list[str]:
+    """Human-readable problems with ``cfg`` (empty = fine). Run by
+    :func:`load_config`; an embedding app that edits a live config in place
+    (a settings UI) can call it on a candidate copy before applying."""
+    problems: list[str] = []
+
+    def get(section: str, key: str):
+        sec = getattr(cfg, section, None)
+        return getattr(sec, key, None) if sec is not None else None
+
+    for (section, key), (lo, inclusive) in _LOWER_BOUNDS.items():
+        v = get(section, key)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            problems.append(f"{section}.{key} must be a number (got {v!r})")
+            continue
+        ok = v >= lo if inclusive else v > lo     # NaN fails both
+        if not ok:
+            problems.append(f"{section}.{key} must be {'>=' if inclusive else '>'} "
+                            f"{lo:g} (got {v!r})")
+    b_min, b_max = get("descent", "b_min"), get("descent", "b_max")
+    if isinstance(b_min, (int, float)) and isinstance(b_max, (int, float)) \
+            and not b_min <= b_max:
+        problems.append(f"descent.b_min ({b_min}) must not exceed descent.b_max ({b_max})")
+    q = get("ensemble", "quantile")
+    if isinstance(q, (int, float)) and not 0.0 < q < 1.0:
+        problems.append(f"ensemble.quantile must be between 0 and 1 (got {q!r})")
+    for section in ("gfs", "hrrr"):
+        fxx = get(section, "download_fxx")
+        if fxx is None:
+            continue
+        if not isinstance(fxx, (list, tuple)) or not all(
+                isinstance(h, int) and not isinstance(h, bool) and h >= 0 for h in fxx):
+            problems.append(f"{section}.download_fxx must be a list of forecast hours "
+                            f"(non-negative integers), got {fxx!r}")
+    return problems
 
 
 def apply_env(cfg: Any, prefix: str) -> None:
@@ -548,4 +631,18 @@ def _coerce_like(current: Any, raw: str) -> Any:
         return int(raw)
     if isinstance(current, float):
         return float(raw)
+    if isinstance(current, list):
+        # "0,1,2", "[0, 1, 2]" or "0 1 2" - never the raw string, which every
+        # consumer would iterate character by character
+        items = raw.strip().strip("[]").replace(",", " ").split()
+        return [_scalar(x) for x in items]
     return raw
+
+
+def _scalar(token: str) -> Any:
+    for conv in (int, float):
+        try:
+            return conv(token)
+        except ValueError:
+            pass
+    return token.strip("\"'")

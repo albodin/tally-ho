@@ -31,15 +31,31 @@ _ISA_LAYERS = [
 _ISA_TOP = 47_000.0
 
 
-def measured_density(pressure_hpa: float, temp_c: float) -> float | None:
+# Real air departs from the ISA by tens of percent at most (hot/cold days,
+# the stratosphere's seasonal swing); a measured density outside this band of
+# the ISA value at the same altitude is a sensor fault - a stuck pressure
+# cell, or Pa reported where hPa is expected - and would scale the fitted
+# descent rate by the square root of the error.
+DENSITY_ISA_RATIO_BAND = (0.5, 2.0)
+
+
+def measured_density(pressure_hpa: float, temp_c: float,
+                     alt_m: float | None = None) -> float | None:
     """rho = P / (R_d * T). ``pressure`` is hPa (radiosonde convention), ``temp``
-    Celsius. Returns None for non-physical inputs."""
+    Celsius. Returns None for non-physical inputs - and, when ``alt_m`` is
+    given, for a density implausibly far from the ISA value there (see
+    :data:`DENSITY_ISA_RATIO_BAND`), so callers fall back to their model."""
     if pressure_hpa is None or temp_c is None:
         return None
     t_k = temp_c + 273.15
     if t_k <= 0.0 or pressure_hpa <= 0.0:
         return None
-    return (pressure_hpa * 100.0) / (R_D * t_k)
+    rho = (pressure_hpa * 100.0) / (R_D * t_k)
+    if alt_m is not None:
+        lo, hi = DENSITY_ISA_RATIO_BAND
+        if not (lo <= rho / isa_density(alt_m) <= hi):
+            return None
+    return rho
 
 
 def isa_density(alt_m: float) -> float:

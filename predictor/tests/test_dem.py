@@ -546,3 +546,144 @@ def test_tile_store_stale_after_tile_change(tmp_path):
     assert got == pytest.approx(
         _named_gradient_dem(tmp_path, tile_store=False).batch(lats, lons).tolist())
     assert next(iter(dem._tile_arrays.values())).mmapped   # re-written, re-mapped
+
+
+# ---- corrupt / hostile tiles never raise into a ground lookup ---------------
+
+class _ExplodingRaster(_GradientRaster):
+    """A tile that opens but fails on every read - a truncated GeoTIFF whose
+    header parses but whose data blocks are missing."""
+
+    def read(self, band, window=None):
+        raise OSError("TIFFReadEncodedTile: read error")
+
+
+@pytest.mark.parametrize("cache_mb", [64.0, 0.0])
+def test_unreadable_tile_falls_back_instead_of_raising(tmp_path, caplog, cache_mb):
+    from windfall.dem import IndexedDEM
+
+    raster = _ExplodingRaster(6.0, 44.0, 8.0, 46.0, 2 / 64.0, n=64)
+    (tmp_path / "bad.tif").touch()
+    dem = IndexedDEM(str(tmp_path), fallback_elevation_m=-1.0,
+                     opener=lambda p: raster, tile_cache_mb=cache_mb)
+    with caplog.at_level("WARNING", logger="windfall.dem"):
+        assert dem(45.0, 7.0) == -1.0
+        assert list(dem.batch([45.0, 45.1], [7.0, 7.1])) == [-1.0, -1.0]
+        assert dem(45.2, 7.2) == -1.0
+    # logged once, not per lookup
+    assert sum("fallback elevation there" in r.getMessage()
+               for r in caplog.records) == 1
+
+
+def test_open_failure_falls_back_instead_of_raising(tmp_path):
+    from windfall.dem import IndexedDEM
+
+    calls = {"n": 0}
+
+    def opener(p):
+        calls["n"] += 1
+        if calls["n"] == 1:                       # the index scan succeeds...
+            return _GradientRaster(6.0, 44.0, 8.0, 46.0, 2 / 64.0, n=64)
+        raise RuntimeError("not recognized as a supported file format")
+
+    (tmp_path / "t.tif").touch()
+    dem = IndexedDEM(str(tmp_path), fallback_elevation_m=-2.0, opener=opener)
+    assert dem(45.0, 7.0) == -2.0                 # ...the lookup's open doesn't
+
+
+def test_resident_tile_treats_nan_pixels_as_holes(tmp_path):
+    """A float raster with NaN voids and no nodata tag: the resident sampler
+    must not return NaN ground (a descent would never reach it)."""
+    import math
+
+    from windfall.dem import IndexedDEM
+
+    raster = _GradientRaster(6.0, 44.0, 8.0, 46.0, 2 / 64.0, n=64)
+    raster._grid[10:12, 10:12] = float("nan")     # a fully-void 2x2 block
+    raster._grid[20, 20] = float("nan")           # a lone void
+    (tmp_path / "nan.tif").touch()
+    pts = [(44.0 + 0.02 * i, 6.0 + 0.013 * i) for i in range(50)]
+    pts += [(46.0 - 10.5 * 2 / 64.0, 6.0 + 10.5 * 2 / 64.0)]
+    lats = [la for la, _ in pts]
+    lons = [lo for _, lo in pts]
+    resident = IndexedDEM(str(tmp_path), fallback_elevation_m=-1.0,
+                          opener=lambda p: raster, tile_cache_mb=64.0)
+    windowed = IndexedDEM(str(tmp_path), fallback_elevation_m=-1.0,
+                          opener=lambda p: raster, tile_cache_mb=0.0)
+    got = list(resident.batch(lats, lons))
+    assert not any(math.isnan(v) for v in got)
+    assert got == pytest.approx(list(windowed.batch(lats, lons)))
+
+
+class _Resp:
+    def __init__(self, body: bytes, length: int | None):
+        import io
+        self._buf = io.BytesIO(body)
+        self.headers = {} if length is None else {"Content-Length": str(length)}
+
+    def read(self, n=-1):
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+@pytest.mark.parametrize("body,length,ok", [
+    (b"II*\x00" + b"x" * 100, 104, True),
+    (b"II*\x00" + b"x" * 50, 104, False),        # connection closed mid-body
+    (b"<html>rate limited</html>", None, False),  # not a TIFF at all
+])
+def test_fetch_url_rejects_truncated_downloads(tmp_path, monkeypatch, body, length, ok):
+    import urllib.request
+
+    from windfall import dem as dem_mod
+
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda url, timeout=None: _Resp(body, length))
+    dest = tmp_path / "t.tif.part"
+    if ok:
+        assert dem_mod._fetch_url("http://x/t.tif", dest) is True
+    else:
+        with pytest.raises(dem_mod.IncompleteDownload):
+            dem_mod._fetch_url("http://x/t.tif", dest)
+
+
+def test_truncated_download_is_not_promoted(tmp_path):
+    """The pass discards a short tile and retries it next pass instead of
+    renaming a partial file into place (where on_disk() would skip it
+    forever)."""
+    from windfall.dem import IncompleteDownload
+
+    cfg = DEMConfig(path=str(tmp_path / "dem"), download_workers=1)
+    box = BBox(45.2, 7.2, 45.4, 7.4)
+
+    def short(url, part):
+        part.write_bytes(b"II*\x00partial")
+        raise IncompleteDownload("got 11 of 9999 bytes")
+
+    assert download_dem_tiles(cfg, box, fetch=short) == []
+    assert list((tmp_path / "dem").glob("*.tif*")) == []
+
+
+def test_download_dem_tiles_stops_when_asked(tmp_path):
+    cfg = DEMConfig(path=str(tmp_path / "dem"), download_workers=1)
+    box = BBox(44.5, 6.5, 47.5, 9.5)          # several tiles
+    fetched = []
+
+    def fetch(url, part):
+        fetched.append(url)
+        part.write_bytes(b"II*\x00")
+        return True
+
+    stop = {"now": False}
+
+    def fetch_then_stop(url, part):
+        stop["now"] = True
+        return fetch(url, part)
+
+    new = download_dem_tiles(cfg, box, fetch=fetch_then_stop,
+                             should_stop=lambda: stop["now"])
+    assert len(fetched) == 1 and len(new) == 1

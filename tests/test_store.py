@@ -520,18 +520,22 @@ def test_latest_tracks_for_active_excludes_landed(store):
 # ---- ntfy tokens ------------------------------------------------------------
 def test_ntfy_token_roundtrip(store):
     assert store.get_ntfy_token("home") is None
-    store.set_ntfy_token("home", "tk_secret_abcd")
-    assert store.get_ntfy_token("home") == "tk_secret_abcd"
+    store.set_ntfy_token("home", "tk_secret_abcd", "https://ntfy.sh")
+    assert store.get_ntfy_token("home") == {"token": "tk_secret_abcd",
+                                            "server": "https://ntfy.sh"}
 
     toks = store.list_ntfy_tokens()
     assert len(toks) == 1
     assert toks[0]["name"] == "home"
     assert toks[0]["hint"] == "…abcd"        # last 4 only
+    assert toks[0]["server"] == "https://ntfy.sh"
     assert toks[0]["refs"] == 0
     assert "token" not in toks[0]            # listing never carries the value
 
-    store.set_ntfy_token("home", "tk_rotated_wxyz")   # same name = replace
-    assert store.get_ntfy_token("home") == "tk_rotated_wxyz"
+    # same name = replace; the server is stored as its canonical origin
+    store.set_ntfy_token("home", "tk_rotated_wxyz", "HTTPS://Push.Example.com:443/x/")
+    assert store.get_ntfy_token("home") == {"token": "tk_rotated_wxyz",
+                                            "server": "https://push.example.com"}
     assert len(store.list_ntfy_tokens()) == 1
 
     assert store.delete_ntfy_token("home") is True
@@ -539,8 +543,15 @@ def test_ntfy_token_roundtrip(store):
     assert store.get_ntfy_token("home") is None
 
 
+def test_ntfy_token_needs_a_valid_server(store):
+    for bad in ("", "ntfy.sh", "file:///x", "https://u:p@h"):
+        with pytest.raises(ValueError):
+            store.set_ntfy_token("home", "tk", bad)
+    assert store.get_ntfy_token("home") is None
+
+
 def test_ntfy_token_ref_counting(store):
-    store.set_ntfy_token("home", "tk_x")
+    store.set_ntfy_token("home", "tk_x", "https://ntfy.sh")
     assert store.ntfy_token_refs("home") == 0
     store.add_subscriber(Subscriber(
         name="alice", lat=45.0, lon=7.0, radius_km=30,
@@ -548,6 +559,231 @@ def test_ntfy_token_ref_counting(store):
         ntfy_token_ref="home"))
     assert store.ntfy_token_refs("home") == 1
     assert store.list_ntfy_tokens()[0]["refs"] == 1
+
+
+def test_v4_migration_binds_tokens_to_their_subscribers_server(tmp_path):
+    """Upgrading a v3 database: a token takes the origin most of its watched
+    locations already send to (live alerts keep their auth); an unreferenced
+    one stays unbound. Sessions + the new indexes appear."""
+    db = tmp_path / "old.db"
+    s = Store(db)
+    s._conn.executescript("""
+        DROP TABLE ntfy_tokens;
+        CREATE TABLE ntfy_tokens (name TEXT PRIMARY KEY, token TEXT NOT NULL,
+                                  updated_at TEXT NOT NULL);
+        DROP TABLE sessions;
+        DROP INDEX idx_flights_active;
+        DROP INDEX idx_alerts_flight;
+        INSERT INTO ntfy_tokens VALUES ('home', 'tk_h', '2026-01-01'), ('lone', 'tk_l', '2026-01-01');
+        PRAGMA user_version = 3;
+    """)
+    for server in ("https://push.example.com/", "https://push.example.com", "https://ntfy.sh"):
+        s.add_subscriber(Subscriber(name="x", lat=45.0, lon=7.0, radius_km=30,
+                                    ntfy_server=server, ntfy_topic="t",
+                                    ntfy_token_ref="home"))
+    s._conn.commit()
+    s.close()
+
+    s = Store(db)
+    try:
+        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == tallyho.store._SCHEMA_VERSION
+        assert s.get_ntfy_token("home") == {"token": "tk_h", "server": "https://push.example.com"}
+        assert s.get_ntfy_token("lone") == {"token": "tk_l", "server": None}
+        names = {r[0] for r in s._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
+        assert {"sessions", "idx_flights_active", "idx_alerts_flight"} <= names
+    finally:
+        s.close()
+
+
+def test_v5_migration_adds_alert_preferences_and_delivery(tmp_path):
+    """Upgrading a v4 database: subscribers gain alert preferences (existing
+    locations default to every alert kind), alerts gain delivery status +
+    detail (legacy rows stay NULL = unknown), and the digest table appears."""
+    db = tmp_path / "v4.db"
+    s = Store(db)
+    s._conn.executescript("""
+        DROP TABLE subscribers;
+        CREATE TABLE subscribers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+            lat REAL NOT NULL, lon REAL NOT NULL, radius_km REAL NOT NULL,
+            ntfy_server TEXT NOT NULL, ntfy_topic TEXT NOT NULL,
+            ntfy_token_ref TEXT, units TEXT NOT NULL DEFAULT 'metric',
+            active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+        INSERT INTO subscribers (name, lat, lon, radius_km, ntfy_server,
+            ntfy_topic, created_at) VALUES ('home', 45, 7, 30, 'https://ntfy.sh',
+            't', '2026-01-01T00:00:00+00:00');
+        DROP TABLE alerts;
+        CREATE TABLE alerts (
+            subscriber_id INTEGER NOT NULL, serial TEXT NOT NULL,
+            launch_day TEXT NOT NULL, alert_type TEXT NOT NULL,
+            distance_km REAL, land_lat REAL, land_lon REAL, sent_at TEXT NOT NULL,
+            UNIQUE (subscriber_id, serial, launch_day, alert_type));
+        INSERT INTO alerts VALUES (1, 'S1', '2026-01-01', 'INBOUND', 4, 45, 7,
+                                   '2026-01-01T12:00:00+00:00');
+        DROP TABLE outlook_digest;
+        PRAGMA user_version = 4;
+    """)
+    s._conn.commit()
+    s.close()
+
+    s = Store(db)
+    try:
+        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == \
+            tallyho.store._SCHEMA_VERSION
+        sub = s.list_subscribers()[0]
+        assert sub.alert_types == ("outlook", "inbound", "update", "landed")
+        assert sub.quiet_start is None and sub.outlook_min_p is None
+        a = s.recent_alerts()[0]
+        assert a["delivery"] is None and a["site_name"] is None
+        s.set_outlook_digest(sub.id, {"k": {"p": 0.5}}, datetime.now(timezone.utc))
+        assert s.get_outlook_digest(sub.id)["items"] == {"k": {"p": 0.5}}
+        # preferences persist through update + the "every kind" NULL encoding
+        sub.alert_types, sub.quiet_start, sub.quiet_end = ("landed",), "22:00", "06:00"
+        s.update_subscriber(sub)
+        got = s.get_subscriber(sub.id)
+        assert got.alert_types == ("landed",) and got.quiet_end == "06:00"
+        # deleting the location drops its digest state
+        s.delete_subscriber(sub.id)
+        assert s.get_outlook_digest(sub.id) is None
+    finally:
+        s.close()
+
+
+# ---- sessions + accounts ----------------------------------------------------
+def test_sessions_lifecycle(store):
+    later = datetime.now(timezone.utc) + timedelta(days=1)
+    store.add_user("admin", "h1")
+    store.create_session("a", "admin", later)
+    store.create_session("b", "admin", later)
+    store.create_session("old", "admin", datetime.now(timezone.utc) - timedelta(seconds=1))
+    assert store.get_session("a")["username"] == "admin"
+    assert store.get_session("old") is None            # expired = gone
+    assert store.get_session("nope") is None
+    assert store.prune_sessions() == 1
+    store.delete_session("a")
+    assert store.get_session("a") is None
+    store.create_session("c", "admin", later)
+    assert store.delete_sessions("admin", keep="c") == 1   # "b" revoked, "c" kept
+    assert store.get_session("b") is None and store.get_session("c") is not None
+    assert store.set_user_password("admin", "h2") and store.get_user_hash("admin") == "h2"
+    assert not store.set_user_password("ghost", "h")
+    assert store.list_usernames() == ["admin"]
+
+
+# ---- history retention + re-keying ------------------------------------------
+def _finished_flight(store, serial, day, last_seen, state="LANDED"):
+    store.upsert_flight({"serial": serial, "launch_day": day.isoformat(),
+                         "state": state, "last_seen": last_seen.isoformat(),
+                         "burst_alt": 31000.0})
+    store.save_prediction(Prediction(
+        serial=serial, launch_day=day, predicted_at=last_seen, land_lat=45.0,
+        land_lon=7.0, land_eta=last_seen, source=PredictionSource.MEASURED,
+        uncertainty_radius_km=1.0, path=[(45.0, 7.0, 1000.0), (45.0, 7.0, 0.0)]))
+    store.append_track_point(serial, day, last_seen.timestamp(), 45.0, 7.0, 100.0)
+    store.record_alert(1, serial, day, AlertType.INBOUND, 3.0, 45.0, 7.0, last_seen)
+    store.record_landing(serial=serial, launch_day=day, land_lat=45.0, land_lon=7.0,
+                         land_alt=100.0, landed_at=last_seen, detected_by="telemetry")
+
+
+def test_prune_history_drops_old_time_series_keeps_summaries(store):
+    now = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    _finished_flight(store, "OLD", date(2026, 1, 1), now - timedelta(days=200))
+    _finished_flight(store, "NEW", date(2026, 10, 30), now - timedelta(days=2))
+    _finished_flight(store, "AIR", date(2026, 1, 2), now - timedelta(days=199), state="DESCENT")
+    assert store.prune_history(now - timedelta(days=90)) == 1
+    assert store.predictions_for("OLD", date(2026, 1, 1)) == []
+    assert store.track_for("OLD", date(2026, 1, 1)) == []
+    assert store.get_alert(1, "OLD", date(2026, 1, 1), AlertType.INBOUND) is None
+    # summaries stay (climatology + recent landings), as do newer/active flights
+    assert store.get_flight("OLD", date(2026, 1, 1))["burst_alt"] == 31000.0
+    assert store.get_landing("OLD", date(2026, 1, 1)) is not None
+    assert store.predictions_for("NEW", date(2026, 10, 30))
+    assert store.predictions_for("AIR", date(2026, 1, 2))
+    assert store.prune_history(now - timedelta(days=90)) == 0   # idempotent
+
+
+def test_prune_history_is_bounded_per_call(store):
+    now = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    for i in range(5):
+        _finished_flight(store, f"F{i}", date(2026, 1, 1 + i), now - timedelta(days=300))
+    assert store.prune_history(now, max_flights=2) == 2
+    assert store.prune_history(now, max_flights=2) == 2
+    assert store.prune_history(now, max_flights=2) == 1
+
+
+def test_rekey_flight_records_moves_alerts_and_landing(store):
+    old, new = date(2026, 6, 8), date(2026, 6, 7)
+    t = datetime(2026, 6, 8, 0, 30, tzinfo=timezone.utc)
+    store.record_alert(1, "S1", old, AlertType.INBOUND, 3.0, 45.0, 7.0, t)
+    store.record_alert(2, "S1", old, AlertType.INBOUND, 3.0, 45.0, 7.0, t)
+    store.record_alert(2, "S1", new, AlertType.INBOUND, 9.0, 45.0, 7.0, t)   # already there
+    store.rekey_flight_records("S1", old, new)
+    assert store.get_alert(1, "S1", new, AlertType.INBOUND) is not None
+    assert store.get_alert(2, "S1", new, AlertType.INBOUND)["distance_km"] == 9.0
+    assert store.get_alert(1, "S1", old, AlertType.INBOUND) is None
+    assert store._conn.execute("SELECT COUNT(*) FROM alerts WHERE launch_day=?",
+                               (old.isoformat(),)).fetchone()[0] == 0
+
+
+# ---- map queries, reader, file permissions ----------------------------------
+def test_latest_predictions_for_active_picks_newest_per_flight(store):
+    day = date(2026, 6, 7)
+    t = datetime(2026, 6, 7, 12, tzinfo=timezone.utc)
+    for serial, state in (("A", "DESCENT"), ("B", "ASCENT"), ("L", "LANDED")):
+        store.upsert_flight({"serial": serial, "launch_day": day.isoformat(), "state": state})
+        for k in range(3):
+            store.save_prediction(Prediction(
+                serial=serial, launch_day=day, predicted_at=t + timedelta(minutes=k),
+                land_lat=45.0 + k, land_lon=7.0, land_eta=t,
+                source=PredictionSource.MEASURED, uncertainty_radius_km=1.0))
+    rows = {r["serial"]: r for r in store.latest_predictions_for_active()}
+    assert set(rows) == {"A", "B"}
+    assert all(r["land_lat"] == 47.0 for r in rows.values())
+    plan = " ".join(r[-1] for r in store._conn.execute(
+        "EXPLAIN QUERY PLAN SELECT p.* FROM flights f CROSS JOIN predictions p "
+        "ON p.rowid = (SELECT p2.rowid FROM predictions p2 WHERE p2.serial=f.serial "
+        "AND p2.launch_day=f.launch_day ORDER BY p2.predicted_at DESC LIMIT 1) "
+        "WHERE f.state != 'LANDED'"))
+    assert "idx_flights_active" in plan and "SCAN p " not in plan + " "
+
+
+def test_reader_is_read_only_and_sees_commits(tmp_path):
+    import sqlite3
+
+    s = Store(tmp_path / "t.db")
+    r = s.reader()
+    try:
+        assert r is not s
+        s.add_user("admin", "h")
+        assert r.count_users() == 1                    # committed rows visible
+        with pytest.raises(sqlite3.OperationalError):
+            r.add_user("x", "h")                       # mode=ro
+    finally:
+        r.close()
+        s.close()
+    mem = Store(":memory:")
+    assert mem.reader() is mem                         # nothing to share
+    mem.close()
+
+
+def test_database_files_are_owner_only(tmp_path):
+    import os
+    import stat
+
+    db = tmp_path / "t.db"
+    db.write_bytes(b"")
+    os.chmod(db, 0o644)                                # a pre-existing, world-readable file
+    s = Store(db)
+    s.set_kv("k", "v")
+    try:
+        for f in (db, tmp_path / "t.db-wal"):
+            assert stat.S_IMODE(os.stat(f).st_mode) == 0o600, f
+    finally:
+        s.close()
+    fresh = tmp_path / "fresh.db"
+    Store(fresh).close()
+    assert stat.S_IMODE(os.stat(fresh).st_mode) == 0o600
 
 
 # ---- future-launch outlook --------------------------------------------------

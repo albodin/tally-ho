@@ -190,9 +190,14 @@ class _ResidentTile:
         c1, r1 = c0 + 1, r0 + 1
         v00, v01 = self.arr[r0, c0], self.arr[r0, c1]
         v10, v11 = self.arr[r1, c0], self.arr[r1, c1]
-        if self.nodata is not None:
+        # NaN pixels are holes too (float rasters often encode voids that
+        # way, nodata tag or not) - unmasked they would make the ground NaN,
+        # so a descent never "reaches" it and integrates out its whole budget
+        if self.nodata is not None or self.arr.dtype.kind == "f":
             block = np.stack((v00, v01, v10, v11)).astype(float)
-            bad = block == self.nodata
+            bad = np.isnan(block)
+            if self.nodata is not None:
+                bad |= block == self.nodata
             n_ok = (~bad).sum(axis=0)
             # nodata corners take the block's mean of the good ones, as
             # sample_bilinear's nan_to_num(nanmean) does; nansum/count avoids
@@ -236,6 +241,10 @@ class _RasterGround:
         self._tile_store = tile_store
         self._tile_arrays: dict[str, _ResidentTile] = {}
         self._tile_bytes = 0
+        # Tiles that failed to read: ground lookups run on the ingest thread
+        # (the tracker asks every descent frame), so a corrupt tile must
+        # degrade to the fallback elevation - never raise into the caller.
+        self._bad: set[str] = set()
 
     # ---- subclass hooks -----------------------------------------------------
     def _tile_key(self, lat: float, lon: float) -> str | None:
@@ -243,6 +252,52 @@ class _RasterGround:
 
     def _dataset(self, key: str):
         raise NotImplementedError
+
+    def _tile_failed(self, key: str, exc: BaseException) -> None:
+        """Retire a tile whose read raised: logged once, then every lookup
+        over it takes the fallback (a reload - new tiles downloaded - retries
+        it). Call under ``_lock``."""
+        if key not in self._bad:
+            log.warning("DEM tile %s unreadable (%s: %s); using %.0f m fallback "
+                        "elevation there", key, type(exc).__name__, exc,
+                        self.fallback)
+        self._bad.add(key)
+        tile = self._tile_arrays.pop(key, None)
+        if tile is not None:
+            self._tile_bytes -= tile.weight
+        ds = self._datasets.pop(key, None)
+        if ds is not None:
+            try:
+                ds.close()
+            except Exception:
+                pass
+
+    def _open_dataset(self, key: str | None):
+        """``_dataset(key)`` that never raises and skips retired tiles. Call
+        under ``_lock``."""
+        if key is None or key in self._bad:
+            return None
+        try:
+            return self._dataset(key)
+        except Exception as exc:
+            self._tile_failed(key, exc)
+            return None
+
+    def _sample_tile(self, key: str, ds, lats: list, lons: list) -> list | None:
+        """Elevations for points inside one tile, or None when the tile turns
+        out unreadable (then retired - see ``_tile_failed``). Call under
+        ``_lock``."""
+        try:
+            tile = self._resident(key, ds)
+            if tile is None:
+                return [sample_bilinear(ds, la, lo, fallback=self.fallback)
+                        for la, lo in zip(lats, lons)]
+            return tile.sample(np.array(lats, dtype=float),
+                               np.array(lons, dtype=float),
+                               self.fallback).tolist()
+        except Exception as exc:
+            self._tile_failed(key, exc)
+            return None
 
     # ---- resident tiles -----------------------------------------------------
     def _resident(self, key: str, ds) -> _ResidentTile | None:
@@ -352,15 +407,13 @@ class _RasterGround:
             if hit is not None:
                 return hit
             key = self._tile_key(lat, lon)
-            ds = self._dataset(key) if key is not None else None
+            ds = self._open_dataset(key)
             if ds is None:
                 return self.fallback
-            tile = self._resident(key, ds)
-            if tile is None:
-                elev = sample_bilinear(ds, lat, lon, fallback=self.fallback)
-            else:
-                elev = float(tile.sample(np.array([lat]), np.array([lon]),
-                                         self.fallback)[0])
+            vals = self._sample_tile(key, ds, [lat], [lon])
+            if vals is None:
+                return self.fallback     # not memoised: a reload may fix it
+            elev = float(vals[0])
             self._remember(cell, elev)
             return elev
 
@@ -405,20 +458,14 @@ class _RasterGround:
             by_tile.setdefault(self._tile_key(lat_l[i], lon_l[i]), []).append((cell, i))
         fresh: dict[tuple[int, int], float] = {}
         for key, items in by_tile.items():
-            ds = self._dataset(key) if key is not None else None
-            if ds is None:
+            ds = self._open_dataset(key)
+            vals = (self._sample_tile(key, ds, [lat_l[i] for _, i in items],
+                                      [lon_l[i] for _, i in items])
+                    if ds is not None else None)
+            if vals is None:
                 for cell, _ in items:
                     fresh[cell] = self.fallback
                 continue
-            tile = self._resident(key, ds)
-            if tile is None:
-                vals = [sample_bilinear(ds, lat_l[i], lon_l[i], fallback=self.fallback)
-                        for _, i in items]
-            else:
-                idx = [i for _, i in items]
-                vals = tile.sample(np.array([lat_l[i] for i in idx]),
-                                   np.array([lon_l[i] for i in idx]),
-                                   self.fallback).tolist()
             for (cell, _), val in zip(items, vals):
                 self._remember(cell, float(val))
                 fresh[cell] = float(val)
@@ -426,6 +473,7 @@ class _RasterGround:
 
     def close(self) -> None:  # pragma: no cover
         with self._lock:
+            self._bad.clear()
             self._tile_arrays.clear()
             self._tile_bytes = 0
             for ds in self._datasets.values():
@@ -472,11 +520,30 @@ class CopernicusDEM(_RasterGround):
         ]
         for cand in candidates:
             if cand.exists():
-                ds = rasterio.open(cand)
+                try:
+                    ds = rasterio.open(cand)
+                except Exception as exc:
+                    # truncated/corrupt file (e.g. a pre-validation partial
+                    # download): move it aside so the downloader - which skips
+                    # tiles already on disk - fetches a fresh copy
+                    self._quarantine(cand, exc)
+                    self._missing.add(name)
+                    return None
                 self._datasets[name] = ds
                 return ds
         self._missing.add(name)
         return None
+
+    @staticmethod
+    def _quarantine(path: Path, exc: BaseException) -> None:  # pragma: no cover - needs rasterio
+        bad = path.with_name(path.name + ".corrupt")
+        try:
+            path.replace(bad)
+            log.warning("DEM tile %s unreadable (%s); moved aside to %s so the "
+                        "next download pass re-fetches it", path.name, exc, bad.name)
+        except OSError:
+            log.warning("DEM tile %s unreadable (%s); using the fallback "
+                        "elevation there", path.name, exc)
 
 
 class IndexedDEM(_RasterGround):
@@ -649,11 +716,41 @@ def _fetch_url(url: str, dest: Path) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=60.0) as resp, dest.open("wb") as fh:
             shutil.copyfileobj(resp, fh, 256 * 1024)
-        return True
+            expected = resp.headers.get("Content-Length")
+            written = fh.tell()
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return False
         raise
+    # HTTPResponse.read(amt) returns b"" on a connection closed mid-body
+    # rather than raising, so copyfileobj "succeeds" on a truncated tile -
+    # which, renamed into place, is skipped by every later pass as already
+    # on disk. Check the length (and the TIFF magic, against e.g. an HTML
+    # error page) and raise, so the caller discards the .part and retries.
+    _check_download(dest, written, expected)
+    return True
+
+
+_TIFF_MAGIC = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")   # classic + BigTIFF
+
+
+class IncompleteDownload(OSError):
+    """A fetched tile is shorter than advertised or not a TIFF at all."""
+
+
+def _check_download(dest: Path, written: int, expected: str | None) -> None:
+    if expected is not None:
+        try:
+            want = int(expected)
+        except ValueError:
+            want = None
+        if want is not None and written != want:
+            raise IncompleteDownload(
+                f"{dest.name}: got {written} of {want} bytes")
+    with dest.open("rb") as fh:
+        head = fh.read(4)
+    if head not in _TIFF_MAGIC:
+        raise IncompleteDownload(f"{dest.name}: not a TIFF (starts {head!r})")
 
 
 ABSENT_FILE = "absent_tiles.json"
@@ -690,6 +787,7 @@ def download_dem_tiles(
     *,
     skip: set[str] | None = None,
     fetch: Callable[[str, Path], bool] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> list[str]:
     """Download the GLO-30 tiles covering ``box`` into ``cfg.path``; returns the
     newly downloaded tile names. Shared by the in-app timer thread and any
@@ -708,7 +806,9 @@ def download_dem_tiles(
     threads (clamped 1..16). ``fetch`` is injectable for tests (it must be
     thread-safe if workers > 1); the default streams via urllib to a ``.part``
     file renamed into place, so a killed download never leaves a truncated
-    .tif."""
+    .tif. ``should_stop()`` is polled before each tile: once true the
+    remaining queue drains as no-ops, so a shutdown doesn't wait out a
+    first pass over a big ROI (which can run for an hour)."""
     if box is None:
         log.debug("no capture ROI (no active subscribers); skipping DEM download")
         return []
@@ -743,7 +843,7 @@ def download_dem_tiles(
 
     def fetch_one(name: str) -> None:
         nonlocal total, have, absent_save_ok
-        if abort.is_set():
+        if abort.is_set() or (should_stop is not None and should_stop()):
             return
         part = dest / f"{name}.tif.part"
         try:

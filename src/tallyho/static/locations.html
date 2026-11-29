@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>tally-ho locations &amp; alerts</title>
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
+  <link rel="stylesheet" href="/static/theme.css" />
+  <link rel="stylesheet" href="/static/dashboard.css" />
+  <link rel="stylesheet" href="/static/locations.css" />
+  <script src="/static/vendor/leaflet/leaflet.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to the location list</a>
+  <header class="topbar">
+    <h1><span aria-hidden="true">🎈</span><span class="word"> tally-ho</span></h1>
+    <nav aria-label="Main">
+      <a href="/">Dashboard</a>
+      <a href="/locations" aria-current="page">Locations<span class="nav-long"> &amp; alerts</span></a>
+      <a href="/settings">Settings</a>
+    </nav>
+    <span class="spacer"></span>
+    <button id="logout" class="tiny secondary" type="button">Sign out</button>
+  </header>
+
+  <div class="loc-app">
+    <main id="main" class="loc-main" tabindex="-1">
+      <div id="status" class="notice" role="status" aria-live="polite"></div>
+
+      <div class="loc-head">
+        <h2 id="locs-h">Watched locations</h2>
+        <button type="button" id="add">+ Add location</button>
+      </div>
+      <p class="lead" id="lead">A sonde predicted to land inside a location's circle triggers that
+        location's alerts. Locations without an ntfy topic are just watched: they show on the map
+        and widen the capture area.</p>
+
+      <form id="sub-form" class="loc-form" autocomplete="off" hidden novalidate>
+        <h3 id="form-title" tabindex="-1">New location</h3>
+        <input type="hidden" id="f-id" />
+
+        <fieldset>
+          <legend>Where</legend>
+          <div class="grid">
+            <label class="span2">Name<input id="f-name" required maxlength="64" placeholder="e.g. home" /></label>
+            <label>Latitude<input id="f-lat" type="number" step="any" min="-90" max="90" required placeholder="50.110" /></label>
+            <label>Longitude<input id="f-lon" type="number" step="any" min="-180" max="180" required placeholder="8.680" /></label>
+            <label>Radius (km)<input id="f-radius" type="number" step="any" min="0.1" required placeholder="30" /></label>
+            <div class="field pick"><span aria-hidden="true">&nbsp;</span>
+              <button type="button" class="secondary" id="f-pick" aria-pressed="false">Pick on map</button></div>
+          </div>
+          <p class="hint" id="pick-hint">Pick on map, then click the map to drop a pin - drag it to fine-tune.
+            The dashed circle previews the radius.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>ntfy notifications</legend>
+          <div class="grid">
+            <label class="span2">Server<input id="f-server" value="https://ntfy.sh" inputmode="url" /></label>
+            <label class="span2">Topic <span class="opt">(leave empty to just watch)</span>
+              <input id="f-topic" placeholder="my-sondes-7a3f" spellcheck="false" /></label>
+            <label>Token
+              <select id="f-token"><option value="">none (public topic)</option></select></label>
+            <label>Units
+              <select id="f-units">
+                <option value="metric">metric (km, m)</option>
+                <option value="imperial">imperial (mi, ft)</option>
+              </select></label>
+          </div>
+          <div class="row">
+            <button type="button" class="secondary" id="f-test" disabled
+                    title="Fill in the ntfy server and topic to enable">Send a test alert</button>
+            <a href="#tokens-sec" class="small">Add a token for a private topic</a>
+          </div>
+        </fieldset>
+
+        <fieldset id="prefs">
+          <legend>Which alerts</legend>
+          <p class="hint" id="prefs-off" hidden>Add an ntfy topic above to choose alerts.</p>
+          <div class="checks">
+            <label class="check"><input type="checkbox" name="atype" value="inbound" checked>
+              <span><b>Coming down nearby</b><span class="sub">a descending sonde is predicted to land inside the circle</span></span></label>
+            <label class="check"><input type="checkbox" name="atype" value="update" checked>
+              <span><b>Updates</b><span class="sub">the predicted landing moved, or left the circle - updates the same notification</span></span></label>
+            <label class="check"><input type="checkbox" name="atype" value="landed" checked>
+              <span><b>Landed</b><span class="sub">with Navigate and Copy-coordinates buttons</span></span></label>
+            <label class="check"><input type="checkbox" name="atype" value="outlook" checked>
+              <span><b>Outlook</b><span class="sub">a scheduled launch may land here in the next days - one summary, updated as forecasts change</span></span></label>
+          </div>
+          <div class="grid">
+            <label>Quiet from<input id="f-quiet-start" type="time" /></label>
+            <label>until<input id="f-quiet-end" type="time" /></label>
+            <label>Outlook alert at<span class="suffix"><input id="f-outlook-p" type="number" min="1" max="100" step="1" placeholder="15" /> %</span></label>
+          </div>
+          <p class="hint">During quiet hours alerts still arrive, silently. The outlook threshold is the
+            chance of landing inside the circle that triggers an outlook alert (empty = the global default).</p>
+        </fieldset>
+
+        <div id="form-err" class="notice" role="alert"></div>
+        <div class="actions">
+          <button type="submit" id="f-submit">Add location</button>
+          <button type="button" class="secondary" id="f-cancel">Cancel</button>
+        </div>
+      </form>
+
+      <ul class="loc-list" id="subs" aria-labelledby="locs-h"></ul>
+
+      <section id="tokens-sec" aria-labelledby="tok-h">
+        <h2 id="tok-h">ntfy tokens</h2>
+        <p class="lead">Only needed for <b>private</b> ntfy topics. Tokens are write-only (just the
+          name and last 4 characters are ever shown) and are only sent to the server they were saved
+          for. Saving under an existing name replaces it.</p>
+        <form id="tok-form" class="tok-form" autocomplete="off">
+          <label>Name<input id="t-name" required maxlength="64" pattern="[A-Za-z0-9_.\-]+"
+            title="letters, digits, _ . -" placeholder="home" /></label>
+          <label>ntfy server<input id="t-server" required value="https://ntfy.sh"
+            title="the ntfy base URL this token is for - it is never sent anywhere else" /></label>
+          <label>Token<input id="t-value" type="password" required autocomplete="new-password"
+            placeholder="tk_…" /></label>
+          <div class="field"><span aria-hidden="true">&nbsp;</span><button type="submit">Save token</button></div>
+        </form>
+        <div class="table-wrap">
+          <table>
+            <caption class="sr-only">Saved ntfy tokens</caption>
+            <thead><tr>
+              <th scope="col">Name</th><th scope="col">Server</th><th scope="col">Token</th>
+              <th scope="col">Used by</th><th scope="col">Saved</th><th scope="col"><span class="sr-only">Actions</span></th>
+            </tr></thead>
+            <tbody id="tokens"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <div id="map" role="region" aria-label="Map of watched locations"></div>
+  </div>
+
+  <script type="module" src="/static/js/locations.js"></script>
+</body>
+</html>

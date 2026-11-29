@@ -2,7 +2,10 @@
 // one form section per config section, PUTs back only the edited fields
 // (keyed by dotted name), maps per-field validation errors onto the form, and
 // drives the restart flow for startup-captured ("restart required") keys.
-import { $, api, status } from "./util.js";
+// Navigation: a section list, a search box (searches advanced sections too),
+// "Show advanced" (engine tuning sections, hidden by default) and "Only
+// changed from default", plus a per-field reset to the default.
+import { $, api, detailText, status } from "./util.js";
 
 const fields = new Map();   // dotted key -> {spec, input, initial, errEl}
 let writable = true;
@@ -101,10 +104,43 @@ function badge(cls, text, title) {
   return b;
 }
 
+// "health_stale_seconds" -> "Health stale (s)": readable names for TOML keys
+// (the key itself stays visible underneath, for config.toml users).
+const UNIT_SUFFIX = [["_seconds", " (s)"], ["_minutes", " (min)"], ["_hours", " (h)"],
+  ["_days", " (days)"], ["_km", " (km)"], ["_mb", " (MB)"], ["_m", " (m)"], ["_ms", " (ms)"],
+  ["_deg", " (°)"], ["_mps", " (m/s)"], ["_pct", " (%)"]];
+const ACRONYM = { gfs: "GFS", dem: "DEM", hrrr: "HRRR", roi: "ROI", tz: "TZ", url: "URL", mqtt: "MQTT",
+  eta: "ETA", id: "ID", db: "DB", ntfy: "ntfy", sigma: "σ", utc: "UTC", gfs_product: "GFS product" };
+function humanize(key) {
+  let k = key, unit = "";
+  for (const [suf, u] of UNIT_SUFFIX) if (k.endsWith(suf)) { k = k.slice(0, -suf.length); unit = u; break; }
+  const words = k.split("_").map((w) => ACRONYM[w] || w);
+  const s = words.join(" ");
+  return s.charAt(0).toUpperCase() + s.slice(1) + unit;
+}
+const sectionId = (name) => `sec-${name || "general"}`;
+const sectionTitle = (sec) => sec.name ? humanize(sec.name) : "General";
+
+function isDefault(f) {
+  try { return JSON.stringify(parseValue(f.spec, f.input)) === JSON.stringify(f.spec.default); }
+  catch { return false; }
+}
+function setInputValue(f, value) {
+  if (f.spec.kind === "bool") f.input.checked = value;
+  else f.input.value = renderValue(f.spec, value);
+}
+
+let fieldSeq = 0;
 function renderSection(sec, frag) {
   const el = document.createElement("section");
+  el.id = sectionId(sec.name);
+  el.dataset.advanced = String(!!sec.advanced);
   const h2 = document.createElement("h2");
-  h2.textContent = sec.name ? `[${sec.name}]` : "general";
+  h2.id = `${el.id}-h`;
+  h2.append(sectionTitle(sec));
+  if (sec.name) { const c = document.createElement("code"); c.textContent = `[${sec.name}]`; h2.append(c); }
+  if (sec.advanced) h2.append(badge("badge-adv", "advanced", "engine tuning - the defaults are calibrated"));
+  el.setAttribute("aria-labelledby", h2.id);
   el.appendChild(h2);
   if (sec.help) {
     const p = document.createElement("p");
@@ -112,29 +148,42 @@ function renderSection(sec, frag) {
     p.textContent = sec.help;
     el.appendChild(p);
   }
-  const grid = document.createElement("div");
-  grid.className = "settings-grid";
   for (const f of sec.fields) {
     const key = dotted(sec.name, f.key);
-    const skey = document.createElement("div");
-    skey.className = "skey";
+    const id = `f${++fieldSeq}`;
+    const row = document.createElement("div");
+    row.className = "srow";
+    row.dataset.key = key;
+    row.dataset.search = `${key} ${humanize(f.key)} ${f.help || ""} ${sec.name || "general"}`.toLowerCase();
+
+    const label = document.createElement("label");
+    label.htmlFor = id;
+    label.append(humanize(f.key));
     const code = document.createElement("code");
     code.textContent = f.key;
-    skey.appendChild(code);
-    if (f.restart_required) {
-      skey.appendChild(badge("badge-restart", "restart",
-                             "applied on the next app restart"));
-    }
-    if (f.env_overridden) {
-      skey.appendChild(badge("badge-env", "env",
-                             `set by ${f.env_var}, which overrides the config file`));
-    }
+    label.append(code);
+    const badges = document.createElement("span");
+    badges.className = "badges";
+    if (f.restart_required) badges.append(badge("badge-restart", "restart", "applied on the next app restart"));
+    if (f.env_overridden) badges.append(badge("badge-env", "env", `set by ${f.env_var}, which overrides the config file`));
+    const changed = badge("badge-changed", "changed", "differs from the default");
+    changed.hidden = true;
+    badges.append(changed);
+    label.append(badges);
+
     const input = makeInput(f);
+    input.id = id;
     input.dataset.key = key;
     if (f.env_overridden || !writable) input.disabled = true;
     const help = document.createElement("div");
-    help.className = "setting-help";
+    help.className = "help";
+    help.id = `${id}-help`;
     help.textContent = f.help || "";
+    const def = document.createElement("span");
+    def.className = "def";
+    def.textContent = `Default: ${f.kind === "bool" ? (f.default ? "on" : "off")
+      : renderValue(f, f.default) === "" ? "(empty)" : renderValue(f, f.default)}`;
+    help.append(def);
     if (f.env_overridden) {
       // visible, not tooltip-only: an editable-looking-but-locked field with
       // no stated reason reads as a bug
@@ -145,11 +194,86 @@ function renderSection(sec, frag) {
     }
     const errEl = document.createElement("div");
     errEl.className = "field-error";
-    grid.append(skey, input, help, errEl);
-    fields.set(key, { spec: f, input, initial: f.value, errEl });
+    errEl.id = `${id}-err`;
+    errEl.setAttribute("role", "alert");
+    input.setAttribute("aria-describedby", `${help.id} ${errEl.id}`);
+
+    const ctl = document.createElement("div");
+    ctl.className = "ctl";
+    ctl.append(input);
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "reset";
+    reset.textContent = "Reset";
+    reset.setAttribute("aria-label", `Reset ${humanize(f.key)} to its default`);
+    reset.hidden = true;
+    if (!input.disabled) ctl.append(reset);
+
+    row.append(label, ctl, help, errEl);
+    el.appendChild(row);
+    const entry = { spec: f, input, initial: f.value, errEl, row, reset, changed, section: sec };
+    reset.addEventListener("click", () => {
+      setInputValue(entry, f.default);
+      refreshDirty();
+      input.focus();
+    });
+    fields.set(key, entry);
   }
-  el.appendChild(grid);
   frag.appendChild(el);
+}
+
+// ---- nav + filters ------------------------------------------------------------
+let sectionsMeta = [];
+const ADV_KEY = "tallyho.settingsAdvanced";
+function buildNav() {
+  const nav = $("snav");
+  const basic = sectionsMeta.filter((s) => !s.advanced), adv = sectionsMeta.filter((s) => s.advanced);
+  const link = (s) => `<a href="#${s.name || "general"}" data-sec="${sectionId(s.name)}">${sectionTitle(s)}<span class="n">${s.fields.length}</span></a>`;
+  nav.innerHTML = basic.map(link).join("")
+    + (adv.length ? `<h3>Advanced</h3>` + adv.map(link).join("") : "")
+    + `<h3>&nbsp;</h3><a href="#account" data-sec="account">Account</a>`;
+}
+function applyFilters() {
+  const q = $("q").value.trim().toLowerCase();
+  const showAdv = $("show-adv").checked || !!q;   // a search looks everywhere
+  const onlyChanged = $("only-changed").checked;
+  let shown = 0;
+  for (const s of sectionsMeta) {
+    const el = $(sectionId(s.name));
+    let visible = 0;
+    for (const f of s.fields) {
+      const entry = fields.get(dotted(s.name, f.key));
+      const hit = (!q || entry.row.dataset.search.includes(q)) && (!onlyChanged || !isDefault(entry));
+      entry.row.hidden = !hit;
+      if (hit) visible++;
+    }
+    const secOn = (showAdv || !s.advanced) && visible > 0;
+    el.hidden = !secOn;
+    if (secOn) shown += visible;
+    const a = document.querySelector(`#snav a[data-sec="${sectionId(s.name)}"]`);
+    if (a) { a.hidden = !showAdv && s.advanced; a.classList.toggle("dim", !secOn); }
+  }
+  const filtering = q || onlyChanged;
+  $("match-count").textContent = filtering ? `${shown} matching setting${shown === 1 ? "" : "s"}` : "";
+  $("no-match").hidden = !(filtering && shown === 0);
+  $("account").hidden = !!filtering;
+}
+// highlight the nav entry of the section in view
+function trackActiveSection() {
+  const obs = new IntersectionObserver((entries) => {
+    for (const e of entries) if (e.isIntersecting) {
+      for (const a of document.querySelectorAll("#snav a")) a.classList.toggle("active", a.dataset.sec === e.target.id);
+    }
+  }, { rootMargin: "-10% 0px -80% 0px" });
+  for (const el of document.querySelectorAll("#sections section, #account")) obs.observe(el);
+}
+function jumpToHash() {
+  const name = location.hash.replace("#", "");
+  if (!name) return;
+  const meta = sectionsMeta.find((s) => (s.name || "general") === name);
+  if (meta && meta.advanced && !$("show-adv").checked) { $("show-adv").checked = true; applyFilters(); }
+  const el = name === "account" ? $("account") : $(sectionId(meta ? meta.name : name));
+  if (el) el.scrollIntoView({ block: "start" });
 }
 
 function refreshDirty() {
@@ -158,6 +282,9 @@ function refreshDirty() {
     const dirty = !f.input.disabled && isDirty(f);
     f.input.classList.toggle("dirty", dirty);
     if (dirty) n += 1;
+    const atDefault = isDefault(f);
+    f.reset.hidden = atDefault;
+    f.changed.hidden = atDefault;
   }
   $("savebar").hidden = n === 0;
   $("dirty-count").textContent = `${n} unsaved change${n === 1 ? "" : "s"}`;
@@ -167,7 +294,7 @@ function refreshDirty() {
 function clearFieldErrors() {
   for (const f of fields.values()) {
     f.errEl.textContent = "";
-    f.input.classList.remove("bad");
+    f.input.removeAttribute("aria-invalid");
   }
 }
 
@@ -177,10 +304,12 @@ function showFieldErrors(errors) {
     const f = fields.get(key);
     if (!f) continue;
     f.errEl.textContent = msg;
-    f.input.classList.add("bad");
+    f.input.setAttribute("aria-invalid", "true");
+    f.row.hidden = false;
+    $(sectionId(f.section.name)).hidden = false;
     if (!firstBad) firstBad = f.input;
   }
-  if (firstBad) firstBad.scrollIntoView({ block: "center" });
+  if (firstBad) { firstBad.scrollIntoView({ block: "center" }); firstBad.focus({ preventScroll: true }); }
 }
 
 function showRestartBanner(pending) {
@@ -286,6 +415,47 @@ async function restartApp() {
     + "be started by hand. Reload this page once it's up.";
 }
 
+// ---- change password ------------------------------------------------------
+function pwMsg(text, ok) {
+  const el = $("pw-msg");
+  el.textContent = text || "";
+  el.className = "notice" + (text ? (ok ? " ok" : " err") : "");
+}
+
+async function changePassword(e) {
+  e.preventDefault();
+  const current = $("pw-current").value, next = $("pw-new").value;
+  if (next !== $("pw-confirm").value) { pwMsg("The new passwords don't match."); return; }
+  if (next.length < 8) { pwMsg("The new password needs at least 8 characters."); return; }
+  $("pw-go").disabled = true;
+  pwMsg(null);
+  try {
+    // plain fetch (not api()): here a 401 usually means "wrong current
+    // password", which must not bounce the page to /login
+    const r = await fetch("/api/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ current_password: current, new_password: next }),
+    });
+    if (r.ok) {
+      $("pw-form").reset();
+      pwMsg("Password changed - other signed-in sessions were signed out.", true);
+      return;
+    }
+    let detail = r.statusText;
+    try { const j = await r.json(); detail = detailText(j.detail ?? j); } catch {}
+    if (r.status === 401 && detail === "authentication required") {   // session gone
+      location.href = "/login";
+      return;
+    }
+    pwMsg(r.status === 401 ? "The current password is incorrect." : detail);
+  } catch (err) {
+    pwMsg("Request failed: " + err.message);
+  } finally {
+    $("pw-go").disabled = false;
+  }
+}
+
 // ---- boot -----------------------------------------------------------------
 async function load() {
   const body = await api("/api/settings");
@@ -295,14 +465,22 @@ async function load() {
       + `those marked "restart" apply on the next restart, and "env" fields are `
       + `controlled by an environment variable.`
     : "Read-only: this server was started without a config file to write.";
+  if (writable) $("intro").textContent = `Saved to ${body.config_path}. Most settings apply at once; `
+    + `"restart" ones on the next restart; "env" ones are set by an environment variable.`;
+  sectionsMeta = body.sections;
   const frag = document.createDocumentFragment();
   for (const sec of body.sections) renderSection(sec, frag);
   const root = $("sections");
   root.textContent = "";
   root.appendChild(frag);
   $("save").disabled = !writable;
+  try { $("show-adv").checked = localStorage.getItem(ADV_KEY) === "true"; } catch { /* ignore */ }
+  buildNav();
   showRestartBanner(body.pending_restart);
   refreshDirty();
+  applyFilters();
+  trackActiveSection();
+  jumpToHash();
 }
 
 $("logout").addEventListener("click", async () => {
@@ -310,9 +488,20 @@ $("logout").addEventListener("click", async () => {
   location.href = "/login";
 });
 $("save").addEventListener("click", save);
+$("pw-form").addEventListener("submit", changePassword);
 $("revert").addEventListener("click", revert);
 $("restart").addEventListener("click", restartApp);
 $("sections").addEventListener("input", refreshDirty);
-$("sections").addEventListener("change", refreshDirty);
+$("sections").addEventListener("change", () => { refreshDirty(); if ($("only-changed").checked) applyFilters(); });
+$("q").addEventListener("input", applyFilters);
+$("only-changed").addEventListener("change", applyFilters);
+$("show-adv").addEventListener("change", (e) => {
+  try { localStorage.setItem(ADV_KEY, String(e.target.checked)); } catch { /* ignore */ }
+  applyFilters();
+});
+$("clear-q").addEventListener("click", () => {
+  $("q").value = ""; $("only-changed").checked = false; applyFilters(); $("q").focus();
+});
+window.addEventListener("hashchange", jumpToHash);
 
 load().catch((e) => status("Failed to load settings: " + e.message));

@@ -297,16 +297,22 @@ def test_apply_outlook_stores_rows_and_alerts_once(store):
     rows = store.list_outlook()
     assert len(rows) == n
     # alerts: only launches inside the 48 h lead window, once per launch
+    # (handle_outlook gates on the REAL clock, launch still ahead and within
+    # the lead - mirror both bounds, or launches between the hour-floored NOW
+    # and the real now make this flaky for ~45 min of every hour)
     lead_rows = [r for r in rows
-                 if (r["launch_time"] - datetime.now(timezone.utc)).total_seconds()
+                 if 0 < (r["launch_time"] - datetime.now(timezone.utc)).total_seconds()
                  <= 48 * 3600]
-    assert len(sink.sent) == len(lead_rows) > 0
-    assert all("outlook" in m.title for m in sink.sent)
-    # a second refresh re-sends nothing (de-dup) but refreshes the rows
+    assert len(lead_rows) > 0
+    # ONE digest push for the location, listing every qualifying launch
+    assert len(sink.sent) == 1 and sink.sent[0].kind == "OUTLOOK"
+    assert len(sink.sent[0].alert_keys) == len(lead_rows)
+    assert len(sink.sent[0].body.splitlines()) >= len(lead_rows)
+    # a second, unchanged refresh re-sends nothing but refreshes the rows
     app._outlook.request_refresh(app._subscribers)
     app._outlook.run_pending()
     assert app.apply_outlook() == n
-    assert len(sink.sent) == len(lead_rows)
+    assert len(sink.sent) == 1
 
 
 def test_apply_outlook_noop_without_results(store):
@@ -497,3 +503,26 @@ def test_refresh_once_process_pool_runs_end_to_end(store, tmp_path):
 
     assert rows == []                 # no GRIB in the workers' cache dir
     assert w.progress is None         # refresh_once's finally cleared it
+
+
+
+def test_stop_abandons_a_running_sweep(store):
+    """stop() mid-sweep: the remaining launches become no-ops (shutdown and a
+    settings restart aren't held hostage), and the partial result is NOT
+    applied over the previous table."""
+    _sub(store)
+    app, _ = _app(store)
+    w = app._outlook
+    w.cfg.outlook.workers = 1
+    calls = []
+    real = w._predict_one
+
+    def stopping(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:
+            w.stop()
+        return real(*a, **k)
+
+    w._predict_one = stopping
+    assert w.refresh_once(app._subscribers) is None
+    assert len(calls) == 2

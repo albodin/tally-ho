@@ -1,0 +1,68 @@
+/* Locations & alerts page: list + form beside a map that stays on screen
+   (desktop), or a pinned map over the list (phones). */
+.loc-app { display:grid; grid-template-columns:minmax(380px, 620px) minmax(0,1fr);
+           height:calc(100vh - var(--topbar-h)); height:calc(100dvh - var(--topbar-h)); }
+.loc-main { overflow-y:auto; padding:16px 18px 40px; border-right:1px solid var(--line); outline:none; }
+.loc-app #map { height:100%; }
+@media (max-width:899px) {
+  .loc-app { display:flex; flex-direction:column-reverse; height:auto; }
+  .loc-app #map { position:sticky; top:0; z-index:5; height:38vh; height:38dvh; min-height:200px;
+                  border-bottom:1px solid var(--line); }
+  .loc-main { overflow:visible; border-right:0; padding:14px 14px 40px; }
+}
+
+.loc-main h2 { font-size:16px; margin:0; }
+.loc-head { display:flex; align-items:center; gap:10px; justify-content:space-between; margin:6px 0 4px; }
+.lead { color:var(--muted); font-size:13px; margin:4px 0 14px; max-width:60ch; }
+#status { margin-bottom:10px; }
+
+/* the add/edit form */
+.loc-form { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+            padding:14px 16px; margin:0 0 16px; display:grid; gap:12px; }
+.loc-form h3 { margin:0; font-size:15px; outline:none; }
+.loc-form fieldset { border:0; border-top:1px solid var(--line); margin:0; padding:10px 0 0; min-width:0; }
+.loc-form legend { font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted);
+                   font-weight:600; padding:0 6px 0 0; }
+.loc-form .grid { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px 12px; align-items:end; }
+.loc-form .span2 { grid-column:span 2; }
+@media (max-width:520px) { .loc-form .grid { grid-template-columns:repeat(2, minmax(0,1fr)); } }
+.loc-form .pick button { width:100%; }
+.loc-form .pick button[aria-pressed="true"] { background:var(--accent); color:#04121f; }
+.loc-form .opt { color:#7d8a9c; }
+.loc-form .hint { color:var(--muted); font-size:12px; margin:8px 0 0; }
+.loc-form .row { display:flex; align-items:center; gap:12px; margin-top:10px; flex-wrap:wrap; }
+.loc-form .small { font-size:12.5px; }
+.loc-form .checks { display:grid; gap:6px; margin:4px 0 12px; }
+.loc-form label.check { flex-direction:row; align-items:flex-start; gap:9px; color:var(--fg); font-size:13px; cursor:pointer; }
+.loc-form label.check input { margin-top:2px; flex:none; }
+.loc-form label.check .sub { display:block; color:var(--muted); font-size:12px; }
+.loc-form .suffix { display:flex; align-items:center; gap:6px; color:var(--fg); }
+.loc-form .suffix input { width:100%; }
+.loc-form fieldset[disabled] .checks, .loc-form fieldset[disabled] .grid { opacity:.5; }
+.loc-form input:invalid[data-touched] { border-color:var(--bad); }
+.loc-form .actions { display:flex; gap:10px; }
+
+/* the location cards */
+.loc-list { list-style:none; margin:0 0 24px; padding:0; display:grid; gap:8px; }
+.loc { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:11px 13px;
+       display:grid; gap:3px; cursor:pointer; }
+.loc:hover { border-color:#3a475a; }
+.loc.editing { border-color:var(--accent); }
+.loc .top { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.loc .name { font-weight:700; font-size:14.5px; background:none; color:var(--fg); padding:0; }
+.loc .acts { margin-left:auto; display:flex; gap:6px; }
+.loc .line { font-size:12.5px; }
+.chip { font-size:11px; font-weight:700; padding:1px 7px; border-radius:9px; }
+.chip.on { background:#244a30; color:#bff0c9; } .chip.off { background:#2b3543; color:var(--muted); }
+.chip.watch { background:#253244; color:#c9d6e6; }
+
+#tokens-sec { border-top:1px solid var(--line); padding-top:14px; }
+.tok-form { display:grid; grid-template-columns:1fr 1.4fr 1.2fr auto; gap:10px; align-items:end; margin-bottom:10px; }
+@media (max-width:620px) { .tok-form { grid-template-columns:1fr 1fr; } }
+.warn-note { color:var(--warn); font-size:12px; }
+
+/* name tags on the rings */
+.ring-label { background:none; border:0; }
+.ring-label span { display:inline-block; transform:translate(-50%, -50%); white-space:nowrap;
+                   background:rgba(15,20,25,.85); color:#dbe4ee; padding:1px 7px; border-radius:7px;
+                   font:600 12px/1.4 system-ui,sans-serif; }

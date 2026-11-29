@@ -98,7 +98,7 @@ def test_html_pages_are_no_store(client):
     """The HTML shells must not be browser-cached: "/" swaps from the setup
     wizard to the dashboard after first run, and a heuristically cached page
     survives that switch until a forced reload."""
-    for page in ("/", "/login", "/settings"):
+    for page in ("/", "/login", "/settings", "/locations"):
         assert client.get(page).headers["cache-control"] == "no-store", page
 
 
@@ -107,7 +107,7 @@ def test_pages_reference_resolvable_assets(client):
     guards against a renamed/moved CSS or JS file breaking a page."""
     import re
 
-    for page in ("/", "/login", "/settings"):
+    for page in ("/", "/login", "/settings", "/locations"):
         html = client.get(page).text
         assets = re.findall(r'(?:href|src)="(/static/[^"]+)"', html)
         assert assets, f"{page} references no static assets?"
@@ -344,13 +344,18 @@ def test_token_save_list_delete_never_echoes_value(client):
     assert secret not in listing.text
     assert "token" not in listing.json()[0]
 
-    # but the send path can read it (this is what the daemon's sink calls)
-    assert client.store.get_ntfy_token("home") == secret
+    # but the send path can read it (this is what the daemon's sink calls),
+    # bound to the default server's origin
+    assert client.store.get_ntfy_token("home") == {"token": secret,
+                                                   "server": "https://ntfy.sh"}
+    assert listing.json()[0]["server"] == "https://ntfy.sh"
 
-    # same name = replace (rotation)
-    client.put("/api/tokens/home", json={"token": "tk_rotated_abcd"})
+    # same name = replace (rotation), here also re-binding the server
+    client.put("/api/tokens/home", json={"token": "tk_rotated_abcd",
+                                         "server": "https://NTFY.example.com:443/base/"})
     assert client.get("/api/tokens").json()[0]["hint"] == "…abcd"
-    assert client.store.get_ntfy_token("home") == "tk_rotated_abcd"
+    assert client.store.get_ntfy_token("home") == {
+        "token": "tk_rotated_abcd", "server": "https://ntfy.example.com"}
 
     assert client.delete("/api/tokens/home").json() == {"deleted": "home"}
     assert client.delete("/api/tokens/home").status_code == 404
@@ -1082,6 +1087,9 @@ def test_api_map_includes_outlook_features(client):
     path = kinds["outlook_path"][0]
     assert path["geometry"]["type"] == "LineString"
     assert path["geometry"]["coordinates"][0] == [7.0, 45.0]
+    # the path names its launch + chance, so the map can pair it with the marker
+    assert path["properties"]["launch_time"] == o["properties"]["launch_time"]
+    assert path["properties"]["p_max"] == o["properties"]["p_max"]
 
 
 def test_api_map_caps_outlook_features(client):
@@ -1154,3 +1162,167 @@ def test_api_outlook_refresh_rejects_disabled_and_standalone(client):
         assert r.status_code == 409 and "daemon" in r.json()["detail"]
     finally:
         store.close()
+
+
+# ---- ntfy destinations: validation + token binding ---------------------------
+@pytest.mark.parametrize("server", [
+    "file:///etc/passwd", "ftp://ntfy.sh", "ntfy.sh", "https://", "https://u:p@ntfy.sh",
+    "https://ntfy.sh/?x=1", "javascript:alert(1)"])
+def test_bad_ntfy_server_rejected_everywhere(sink_client, server):
+    sink = RecordingSink(ok=True)
+    c = sink_client(sink)
+    assert c.post("/api/subscribers", json=_payload(ntfy_server=server)).status_code == 422
+    assert c.post("/api/test-ntfy", json={"ntfy_server": server,
+                                          "ntfy_topic": "t"}).status_code == 422
+    assert c.put("/api/tokens/x", json={"token": "tk", "server": server}).status_code == 422
+    assert sink.sent == []
+
+
+@pytest.mark.parametrize("topic", ["../v1/account", "a/b", "t?x=1", "has space", "x" * 65])
+def test_bad_ntfy_topic_rejected(sink_client, topic):
+    c = sink_client(RecordingSink(ok=True))
+    assert c.post("/api/subscribers", json=_payload(ntfy_topic=topic)).status_code == 422
+    assert c.post("/api/test-ntfy", json={"ntfy_server": "https://ntfy.sh",
+                                          "ntfy_topic": topic}).status_code == 422
+
+
+def test_blank_topic_still_means_watch_only(client):
+    assert client.post("/api/subscribers", json=_payload(ntfy_topic="")).status_code == 201
+
+
+def test_token_cannot_be_steered_to_another_server(sink_client):
+    """A saved token only ever goes to the origin it was saved for - not via a
+    test send, not via a watched location pointed elsewhere."""
+    sink = RecordingSink(ok=True)
+    c = sink_client(sink)
+    c.put("/api/tokens/home", json={"token": "tk_value", "server": "https://ntfy.example.com"})
+    r = c.post("/api/test-ntfy", json={"ntfy_server": "https://attacker.example",
+                                       "ntfy_topic": "t", "ntfy_token_ref": "home"})
+    assert r.status_code == 422 and "ntfy.example.com" in r.json()["detail"]
+    assert sink.sent == []
+    r = c.post("/api/subscribers", json=_payload(ntfy_server="https://attacker.example",
+                                                 ntfy_token_ref="home"))
+    assert r.status_code == 422
+    # the right server (any path under its origin) is fine
+    r = c.post("/api/subscribers", json=_payload(ntfy_server="https://ntfy.example.com/",
+                                                 ntfy_token_ref="home"))
+    assert r.status_code == 201
+    sid = r.json()["id"]
+    r = c.put(f"/api/subscribers/{sid}", json=_payload(
+        ntfy_server="https://attacker.example", ntfy_token_ref="home"))
+    assert r.status_code == 422
+
+
+def test_unbound_legacy_token_must_be_resaved(client):
+    client.store._conn.execute(
+        "INSERT INTO ntfy_tokens (name, token, updated_at, server) "
+        "VALUES ('old', 'tk_old', '2026-01-01T00:00:00+00:00', NULL)")
+    r = client.post("/api/subscribers", json=_payload(ntfy_token_ref="old"))
+    assert r.status_code == 422 and "re-save" in r.json()["detail"]
+    assert client.get("/api/tokens").json()[0]["server"] is None
+
+
+def test_list_limits_are_clamped(client):
+    assert client.get("/api/alerts?limit=1000000").json()["limit"] == 500
+    assert client.get("/api/alerts?limit=-5&offset=-3").json()["offset"] == 0
+    assert client.get("/api/flights?limit=99999999").status_code == 200
+
+
+def test_get_endpoints_read_through_a_separate_connection(tmp_path):
+    """File-backed stores hand the web UI a read-only second connection, so a
+    long write transaction (a history-replay batch) can't block the
+    dashboard - and the dashboard can't block ingest."""
+    store = Store(tmp_path / "t.db")
+    c = TestClient(create_app(Config(), store))
+    login(c, store)
+    seen = threading.Event()
+
+    def hold_write_lock():
+        with store.batch():           # holds the store's write lock
+            seen.set()
+            time.sleep(1.0)
+
+    t = threading.Thread(target=hold_write_lock)
+    t.start()
+    seen.wait(5)
+    t0 = time.monotonic()
+    assert c.get("/api/map").status_code == 200
+    assert time.monotonic() - t0 < 0.8   # didn't wait out the batch
+    t.join()
+    store.close()
+
+
+# ---- per-location alert preferences ------------------------------------------
+def test_subscriber_alert_preferences_round_trip(client):
+    r = client.post("/api/subscribers", json=_payload(ntfy_token_ref=None))
+    assert r.status_code == 201
+    body = r.json()
+    # defaults: every kind, no quiet hours, the global outlook threshold
+    assert body["alert_types"] == ["outlook", "inbound", "update", "landed"]
+    assert body["quiet_start"] is None and body["outlook_min_p"] is None
+    sid = body["id"]
+    r = client.put(f"/api/subscribers/{sid}", json=_payload(
+        ntfy_token_ref=None, alert_types=["landed", "inbound"],
+        quiet_start="22:30", quiet_end="07:00", outlook_min_p=0.4))
+    assert r.status_code == 200, r.text
+    got = client.get(f"/api/subscribers/{sid}").json()
+    assert got["alert_types"] == ["inbound", "landed"]     # canonical order
+    assert (got["quiet_start"], got["quiet_end"]) == ("22:30", "07:00")
+    assert got["outlook_min_p"] == 0.4
+    # blank strings clear quiet hours; [] = push nothing
+    client.put(f"/api/subscribers/{sid}", json=_payload(
+        ntfy_token_ref=None, alert_types=[], quiet_start="", quiet_end=""))
+    got = client.get(f"/api/subscribers/{sid}").json()
+    assert got["alert_types"] == [] and got["quiet_start"] is None
+
+
+@pytest.mark.parametrize("over", [
+    {"alert_types": ["sms"]},
+    {"quiet_start": "25:00", "quiet_end": "07:00"},
+    {"quiet_start": "7am", "quiet_end": "08:00"},
+    {"quiet_start": "22:00"},                    # one without the other
+    {"outlook_min_p": 1.5},
+])
+def test_subscriber_alert_preferences_validated(client, over):
+    r = client.post("/api/subscribers", json=_payload(ntfy_token_ref=None, **over))
+    assert r.status_code == 422, r.text
+
+
+def test_alerts_carry_delivery_and_outlook_launch(client):
+    from datetime import date, datetime, timezone
+
+    from tallyho.models import AlertType
+
+    st = client.store
+    sid = st.add_subscriber(Subscriber(name="home", lat=45, lon=7, radius_km=30,
+                                       ntfy_server="https://ntfy.sh", ntfy_topic="t"))
+    now = datetime(2026, 6, 7, 12, tzinfo=timezone.utc)
+    st.record_alert(sid, "10410@11:15", date(2026, 6, 8), AlertType.OUTLOOK, 40.0,
+                    45.3, 7.2, now, delivery="pending",
+                    detail={"site_id": "10410", "site_name": "Essen",
+                            "launch_time": "2026-06-08T11:15:00+00:00", "p": 0.69})
+    st.record_alert(sid, "S1", date(2026, 6, 7), AlertType.INBOUND, 4.0, 45, 7, now,
+                    delivery="pending")
+    st.set_alert_delivery([(sid, "S1", date(2026, 6, 7), "INBOUND")], "failed",
+                          "HTTP 403 from the ntfy server")
+    items = {a["alert_type"]: a for a in client.get("/api/alerts").json()["items"]}
+    assert items["OUTLOOK"]["site_name"] == "Essen"
+    assert items["OUTLOOK"]["launch_time"] == "2026-06-08T11:15:00+00:00"
+    assert items["OUTLOOK"]["delivery"] == "pending"
+    assert items["INBOUND"]["delivery"] == "failed"
+    assert "403" in items["INBOUND"]["delivery_detail"]
+    assert items["INBOUND"]["site_name"] is None
+
+
+def test_outlook_reports_enabled_and_threshold(client):
+    body = client.get("/api/outlook").json()
+    assert body["enabled"] is False
+    assert body["notify_probability"] == 0.15
+
+
+def test_settings_sections_flag_advanced(client):
+    secs = {s["name"]: s for s in client.get("/api/settings").json()["sections"]}
+    assert secs["tracker"]["advanced"] is True
+    assert secs["notify"]["advanced"] is False and secs[None]["advanced"] is False
+    log_level = next(f for f in secs[None]["fields"] if f["key"] == "log_level")
+    assert log_level["kind"] == "enum" and "DEBUG" in log_level["choices"]

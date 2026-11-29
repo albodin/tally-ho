@@ -64,7 +64,7 @@ def init_worker(cfg) -> None:
         cfg,
         ground_fn=ground,
         gfs_source=make_wind_source(cfg),
-        climatology=Climatology(Store(cfg.db_path)),
+        climatology=Climatology(Store.open_readonly(cfg.db_path)),
     )
     # Give the DEM's rasterio handles back before the interpreter tears itself
     # down; finalization order otherwise raises where nothing can print it and

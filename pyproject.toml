@@ -14,7 +14,7 @@ authors = [{ name = "tally-ho" }]
 # this repo). Not on PyPI - install it first: pip install -e ./predictor
 dependencies = [
     "numpy>=2.5.1",
-    "windfall",
+    "windfall>=0.1.0",   # the local ./predictor package - an unrelated 0.0.0 "windfall" squats the name on PyPI
 ]
 
 # Heavy / optional I/O dependencies. The core (geofence, alerts, store, and the

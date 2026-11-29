@@ -14,6 +14,7 @@ Layers:
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import random
@@ -55,9 +56,11 @@ def raw_in_scope(msg: object, box: BBox | None,
     try:
         lat = float(msg["lat"])   # type: ignore[arg-type]
         lon = float(msg["lon"])   # type: ignore[arg-type]
-    except (KeyError, TypeError, ValueError):
+        return box.contains(lat, normalize_lon(lon))
+    except Exception:   # noqa: BLE001 - runs on the MQTT thread: never raise
+        # e.g. OverflowError from a 400-digit JSON integer - an exception here
+        # would kill paho's network loop. Let the real parser reject it.
         return True
-    return box.contains(lat, normalize_lon(lon))
 
 
 class DropOldestQueue:
@@ -133,29 +136,81 @@ def backoff_delay(
     return max(0.0, raw)
 
 
-class TelemetryProcessor:
-    """Parse + de-dup + reorder. Feeds ordered frames to ``on_frames``."""
+class ErrorThrottle:
+    """Rate-limited exception logging for per-message error paths: one
+    traceback per ``every_seconds``, the rest counted and summarised, so a
+    sonde that trips the same bug on every frame can't flood the log."""
 
-    def __init__(self, cfg: IngestConfig, on_frames: FramesCallback):
+    def __init__(self, logger: logging.Logger, what: str,
+                 every_seconds: float = 30.0, clock=time.monotonic):
+        self._log = logger
+        self._what = what
+        self._every = every_seconds
+        self._clock = clock
+        self._last: float | None = None
+        self._suppressed = 0
+        self.total = 0
+
+    def report(self, detail: str) -> None:
+        """Call from inside an ``except`` block."""
+        self.total += 1
+        now = self._clock()
+        if self._last is not None and now - self._last < self._every:
+            self._suppressed += 1
+            return
+        extra = (f" ({self._suppressed} more since last report)"
+                 if self._suppressed else "")
+        self._log.exception("%s failed for %s%s", self._what, detail, extra)
+        self._last = now
+        self._suppressed = 0
+
+
+class TelemetryProcessor:
+    """Parse + de-dup + reorder. Feeds ordered frames to ``on_frames``.
+
+    Hostile-input boundary: :meth:`handle_raw` never raises - a message that
+    trips anything (parser, reorder buffer, downstream callback) is counted as
+    rejected and logged at a bounded rate, so one bad frame can't take the
+    consumer loop down."""
+
+    def __init__(self, cfg: IngestConfig, on_frames: FramesCallback,
+                 clock: Callable[[], float] = time.time):
         self.cfg = cfg
         self.on_frames = on_frames
         self.buffer = ReorderBuffer(
             hold_seconds=cfg.reorder_hold_seconds,
             dedup_ttl_seconds=cfg.dedup_ttl_seconds,
         )
+        self._clock = clock
         self.parsed = 0
         self.rejected = 0
+        self.future_rejected = 0
+        self._errors = ErrorThrottle(log, "telemetry handling")
 
     def handle_raw(self, msg: dict) -> None:
         """Handle one raw telemetry dict from the stream."""
-        frame = try_parse_frame(msg)
-        if frame is None:
+        try:
+            frame = try_parse_frame(msg)
+            if frame is None:
+                self.rejected += 1
+                return
+            # A frame stamped well into the future (a bad uploader clock, or a
+            # hostile one) would pin the reorder watermark - every later real
+            # frame then looks out-of-order - and leave a flight whose
+            # last_seen never ages into a timeout. Sonde clocks run a few
+            # seconds ahead, nowhere near this.
+            if frame.t > self._clock() + self.cfg.max_future_seconds:
+                self.rejected += 1
+                self.future_rejected += 1
+                return
+            self.parsed += 1
+            released = self.buffer.push(frame)
+            if released:
+                self.on_frames(released)
+        except Exception:  # noqa: BLE001 - hostile input must not kill the loop
             self.rejected += 1
-            return
-        self.parsed += 1
-        released = self.buffer.push(frame)
-        if released:
-            self.on_frames(released)
+            serial = msg.get("serial") if isinstance(msg, dict) else None
+            self._errors.report(f"serial {str(serial)[:48]!r}")
 
     def flush(self) -> None:
         released = self.buffer.flush()
@@ -178,15 +233,29 @@ class SondeHubStream:
     the app enqueues), so all parsing/tracking runs on a single consumer
     thread (predictions compute on the app's PredictWorker thread)."""
 
-    def __init__(self, on_raw: Callable[[dict], None], cfg: IngestConfig):
+    def __init__(self, on_raw: Callable[[dict], None], cfg: IngestConfig,
+                 clock: Callable[[], float] = time.monotonic):
         self.on_raw = on_raw
         self.cfg = cfg
         self._stop = False
+        self._clock = clock
+        self.last_message_at: float | None = None
+        self._errors = ErrorThrottle(log, "SondeHub message")
+
+    def stalled(self) -> bool:
+        """True when a connected stream has delivered nothing for
+        ``stall_reconnect_seconds``. The global firehose is never that quiet,
+        so silence means a wedged connection (or a dead paho loop thread) -
+        pysondehub's own reconnect path can't be relied on to notice."""
+        limit = self.cfg.stall_reconnect_seconds
+        if limit <= 0 or self.last_message_at is None:
+            return False
+        return self._clock() - self.last_message_at > limit
 
     def run_forever(self) -> None:  # pragma: no cover - needs network/broker
         """Connect and pump frames until :meth:`stop`. Reconnects with backoff."""
         try:
-            import sondehub  # lazy: only needed for live ingest
+            _Stream = _stream_class()
         except ImportError as exc:  # pragma: no cover
             raise RuntimeError(
                 "pysondehub not installed; `pip install '.[ingest]'` for live ingest"
@@ -196,15 +265,24 @@ class SondeHubStream:
         while not self._stop:
             stream = None
             try:
-                stream = sondehub.Stream(
-                    on_message=self._on_message,
-                    auto_start_loop=False,
-                )
+                # asJson=True hands us the raw payload so a non-JSON message
+                # fails inside our guarded callback, not in pysondehub's
+                # json.loads on paho's thread.
+                stream = _Stream(on_message=self._on_message,
+                                 auto_start_loop=False, asJson=True)
+                # belt and braces: paho logs (instead of re-raising and
+                # killing its loop thread) anything a callback still raises
+                stream.mqttc.suppress_exceptions = True
                 stream.loop_start()
                 log.info("connected to SondeHub MQTT")
                 attempt = 0  # reset backoff on a clean connect
+                self.last_message_at = self._clock()
                 while not self._stop:
                     time.sleep(1.0)
+                    if self.stalled():
+                        log.warning("no SondeHub messages for %.0fs; reconnecting",
+                                    self._clock() - self.last_message_at)
+                        break
             except Exception:  # noqa: BLE001 - we genuinely want to retry anything
                 log.exception("SondeHub stream error; will reconnect")
             finally:
@@ -226,8 +304,61 @@ class SondeHubStream:
             time.sleep(delay)
             attempt += 1
 
-    def _on_message(self, msg: dict) -> None:  # pragma: no cover - callback thread
-        self.on_raw(msg)
+    def _on_message(self, payload) -> None:
+        """paho callback thread: must never raise (see run_forever)."""
+        self.last_message_at = self._clock()
+        try:
+            msg = json.loads(payload) if isinstance(payload, (bytes, str)) else payload
+            self.on_raw(msg)
+        except Exception:  # noqa: BLE001
+            self._errors.report("payload")
 
     def stop(self) -> None:
         self._stop = True
+
+
+def _stream_class():
+    """``sondehub.Stream`` with two fixes (imported lazily - only live ingest
+    needs it)."""
+    import http.client
+    import ssl
+    from urllib.parse import urlparse
+
+    import sondehub
+
+    class _Stream(sondehub.Stream):
+        _tls_ready = False
+
+        # pysondehub fetches the websocket URL with no timeout - from the
+        # constructor AND from paho's disconnect callback - so a hung API
+        # call could wedge reconnects forever.
+        def get_url(self):
+            conn = http.client.HTTPSConnection("api.v2.sondehub.org", timeout=30)
+            try:
+                conn.request("GET", "/sondes/websocket")
+                return conn.getresponse().read().decode("utf-8")
+            finally:
+                conn.close()
+
+        # pysondehub's own ws_connect, except for TLS: it calls paho 1.x's
+        # tls_set(), which reads ssl.PROTOCOL_TLSv1_2 - removed in Python
+        # 3.15. A default context is what tls_set() ends up with anyway
+        # (CA-verified, hostname-checked).
+        def ws_connect(self):
+            parts = urlparse(self.get_url())
+            self.mqttc.on_message = self._on_message
+            self.mqttc.on_connect = self._on_connect
+            self.mqttc.on_disconnect = self._on_disconnect
+            self.mqttc.ws_set_options(path=f"{parts.path}?{parts.query}",
+                                      headers={"Host": parts.netloc})
+            if not self._tls_ready:
+                self.mqttc.tls_set_context(ssl.create_default_context())
+                self._tls_ready = True
+            try:
+                self.mqttc.connect(parts.netloc, 443, 60)
+            except OSError:
+                pass   # as upstream: paho's loop thread retries
+            if self.auto_start_loop:
+                self.mqttc.loop_start()
+
+    return _Stream

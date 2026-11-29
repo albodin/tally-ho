@@ -275,3 +275,45 @@ def test_fetch_corpus_winds_skips_cached_cycles(tmp_path, monkeypatch):
     lines = []
     assert fetch_corpus_winds(cfg, corpus, printer=lines.append) == 0
     assert any("already in" in ln for ln in lines)
+
+
+# ---- untrusted serials / bodies ----------------------------------------------
+
+def test_download_corpus_rejects_path_traversal_serials(tmp_path):
+    """Recovery reports are user-submitted, and the serial becomes a filename:
+    one that would escape the corpus dir is skipped, never fetched."""
+    out = tmp_path / "corpus"
+    reports = [_report("../escaped"), _report("/abs/path"), _report("OK123")]
+    fetched = []
+
+    def telemetry(serial):
+        fetched.append(serial)
+        return _frames(serial)
+
+    paths = download_corpus(out, recovered_fn=lambda **kw: reports,
+                            telemetry_fn=telemetry)
+    assert fetched == ["OK123"]
+    assert [p.name for p in paths] == ["OK123.json"]
+    assert not (tmp_path / "escaped.json").exists()
+    assert sorted(p.name for p in out.iterdir()) == ["OK123.json"]  # no .tmp left
+
+
+def test_url_serial_encodes_slashes():
+    from windfall.history import LIVE_SERIAL_URL, _url_serial
+
+    url = LIVE_SERIAL_URL.format(serial=_url_serial("../../x"))
+    assert url.endswith("/sonde/..%2F..%2Fx")
+
+
+def test_decode_json_body_caps_decompressed_size(monkeypatch):
+    """A small gzip that expands past the cap is refused, not inflated."""
+    import pytest
+
+    from windfall import history
+
+    monkeypatch.setattr(history, "MAX_RESPONSE_BYTES", 1000)
+    bomb = gzip.compress(b"[" + b"0," * 5000 + b"0]")     # ~10 kB expanded
+    assert len(bomb) < 1000
+    with pytest.raises(history.ResponseTooLarge):
+        decode_json_body(bomb)
+    assert decode_json_body(gzip.compress(b"[1, 2, 3]")) == [1, 2, 3]

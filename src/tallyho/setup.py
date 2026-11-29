@@ -6,6 +6,10 @@ account exists. Until then only a setup page is served - the wizard creates
 the admin account, writes its choices into the config file, and the process
 continues straight into the normal pipeline, no restart needed.
 
+The wizard is the one unauthenticated way to create an account, so it asks
+for a one-time setup code that is only printed to the server's log: someone
+else on the network reaching the page first can't claim the admin account.
+
 The seeded template ships in the package (``config.example.toml``) with every
 setting commented out at its default, so an untouched file always tracks the
 code's defaults; the app writes it once and never modifies it afterwards -
@@ -22,7 +26,8 @@ import threading
 from importlib import resources
 from pathlib import Path
 
-from .auth import MIN_PASSWORD_LEN, hash_password
+from .auth import (MAX_PASSWORD_LEN, MIN_PASSWORD_LEN, LoginLimiter,
+                   hash_password, make_setup_code, setup_code_matches)
 from .config import Config, load_config
 from .store import Store
 
@@ -76,8 +81,10 @@ def write_config_values(path: str | Path, values: dict) -> None:
 
 
 def create_setup_app(cfg: Config, store: Store, config_path: str | Path,
-                     on_complete=None):
-    """The wizard-only FastAPI app served while setup is incomplete."""
+                     on_complete=None, setup_code: str | None = None):
+    """The wizard-only FastAPI app served while setup is incomplete.
+    ``setup_code`` is the one-time code the wizard must be given (logged by
+    :func:`run_setup`); a fresh one is generated and logged when omitted."""
     try:
         from fastapi import FastAPI, HTTPException, Request
         from fastapi.responses import FileResponse, RedirectResponse
@@ -90,12 +97,20 @@ def create_setup_app(cfg: Config, store: Store, config_path: str | Path,
             "- or edit the config file, set [web] enabled = false, and rerun"
         ) from exc
 
-    from .auth import SESSION_MAX_AGE, session_secret
+    from .auth import (SESSION_COOKIE, SESSION_MAX_AGE, OriginGuard,
+                       SecurityHeaders, SessionRegistry, session_secret)
+
+    if setup_code is None:
+        setup_code = make_setup_code()
+        log_setup_code(setup_code)
+    limiter = LoginLimiter()
+    sessions = SessionRegistry(store)
 
     class SetupIn(BaseModel):
         model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+        setup_code: str = Field(min_length=1, max_length=64)
         username: str = Field(min_length=1, max_length=64)
-        password: str = Field(min_length=MIN_PASSWORD_LEN)
+        password: str = Field(min_length=MIN_PASSWORD_LEN, max_length=MAX_PASSWORD_LEN)
         gfs_enabled: bool = True
         hrrr_enabled: bool = False
         dem_enabled: bool = True
@@ -105,7 +120,10 @@ def create_setup_app(cfg: Config, store: Store, config_path: str | Path,
     # Same signing secret as the main app, so the wizard's login survives the
     # handover to the real dashboard.
     app.add_middleware(SessionMiddleware, secret_key=session_secret(store),
-                       max_age=SESSION_MAX_AGE, same_site="lax")
+                       session_cookie=SESSION_COOKIE, max_age=SESSION_MAX_AGE,
+                       same_site="lax", https_only=cfg.web.secure_cookies)
+    app.add_middleware(OriginGuard)
+    app.add_middleware(SecurityHeaders)
     # Mounted before the routes so the wizard's stylesheet isn't swallowed by
     # the catch-all redirect below.
     app.mount("/static", StaticFiles(directory=_SETUP_HTML.parent), name="static")
@@ -125,6 +143,15 @@ def create_setup_app(cfg: Config, store: Store, config_path: str | Path,
     def complete(payload: SetupIn, request: Request):
         if store.count_users() > 0:
             raise HTTPException(status_code=409, detail="setup already completed")
+        key = request.client.host if request.client else "?"
+        wait = limiter.begin(key)
+        if wait > 0:
+            raise HTTPException(status_code=429,
+                                detail=f"Too many wrong setup codes; retry in {wait:.0f}s")
+        ok = setup_code_matches(payload.setup_code, setup_code)
+        limiter.finish(key, ok)
+        if not ok:
+            raise HTTPException(status_code=403, detail="invalid setup code")
         write_config_values(config_path, {
             "gfs": {"enabled": payload.gfs_enabled,
                     "keep_hours": payload.gfs_keep_hours},
@@ -132,7 +159,8 @@ def create_setup_app(cfg: Config, store: Store, config_path: str | Path,
             "dem": {"enabled": payload.dem_enabled},
         })
         store.add_user(payload.username, hash_password(payload.password))
-        request.session["user"] = payload.username
+        request.session.clear()
+        request.session["sid"] = sessions.create(payload.username)
         log.info("setup complete: account %r created, config written to %s",
                  payload.username, config_path)
         if on_complete is not None:
@@ -144,6 +172,12 @@ def create_setup_app(cfg: Config, store: Store, config_path: str | Path,
         return RedirectResponse("/")
 
     return app
+
+
+def log_setup_code(code: str) -> None:
+    # WARNING so it shows at any log level; the container log is the channel
+    # (docker logs / the Unraid log view), a terminal for bare-metal runs.
+    log.warning("first-run setup code: %s  (enter it in the setup wizard)", code)
 
 
 def run_setup(cfg: Config, store: Store, config_path: str | Path) -> bool:  # pragma: no cover - needs uvicorn/network

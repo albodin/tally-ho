@@ -236,12 +236,20 @@ class FlightProfile:
     def to_json(self) -> dict:
         return {
             "bin_size_m": self.bin_size_m,
+            "gap_fill_m": self.gap_fill_m,
             "bins": [b.to_json() for _, b in sorted(self._bins.items())],
         }
 
     @classmethod
-    def from_json(cls, d: dict) -> "FlightProfile":
-        p = cls(bin_size_m=d.get("bin_size_m", 150.0))
+    def from_json(cls, d: dict, gap_fill_m: float | None = None) -> "FlightProfile":
+        """Rebuild a saved profile. ``gap_fill_m`` is configuration, not data:
+        pass the live value (saved profiles predate it being stored, and a
+        retuned setting should apply to restored flights too); absent, the
+        stored value, else the constructor default."""
+        if gap_fill_m is None:
+            gap_fill_m = d.get("gap_fill_m")
+        p = (cls(bin_size_m=d.get("bin_size_m", 150.0)) if gap_fill_m is None
+             else cls(bin_size_m=d.get("bin_size_m", 150.0), gap_fill_m=gap_fill_m))
         for raw in d.get("bins", []):
             b = WindBin.from_json(raw)
             p._bins[p._idx(b.alt)] = b
@@ -568,7 +576,7 @@ def update_profile_from_pair(
     # density varies slowly with altitude across one 150 m bin).
     rho = None
     if b.pressure is not None and b.temp is not None:
-        rho = measured_density(b.pressure, b.temp)
+        rho = measured_density(b.pressure, b.temp, alt_m=b.alt)
     lon_mid = normalize_lon(a.lon + ((b.lon - a.lon + 180.0) % 360.0 - 180.0) / 2.0)
     profile.add_sample(seg.alt_mid, seg.wind_u, seg.wind_v, rho,
                        lat=(a.lat + b.lat) / 2.0, lon=lon_mid, t=(a.t + b.t) / 2.0,

@@ -21,7 +21,13 @@ Design notes:
   table.
 * Everything but ``/api/health``, ``/login`` and ``POST /api/login`` requires a
   session cookie (see :mod:`tallyho.auth`); the account is created by the
-  first-run setup wizard (:mod:`tallyho.setup`).
+  first-run setup wizard (:mod:`tallyho.setup`). Every response carries a CSP
+  and the usual hardening headers; cross-site state changes are refused.
+* A saved token is bound to one ntfy server origin: subscribers and test
+  sends that would carry it to another host are rejected (and the send path
+  refuses too), so "write-only" also means "can't be exfiltrated".
+* GET endpoints read through ``store.reader()`` - a separate read-only SQLite
+  connection - so dashboard queries never queue behind ingest's write lock.
 """
 
 import asyncio
@@ -44,7 +50,8 @@ from windfall.geo import haversine_km
 
 from . import settings_meta
 from .config import Config, display_tz_name
-from .models import Subscriber
+from .models import (ALERT_KINDS, NTFY_TOPIC_RE, QUIET_TIME_RE, Subscriber,
+                     ntfy_origin, ntfy_server_error)
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -53,6 +60,7 @@ _STATIC = Path(__file__).resolve().parent / "static"
 _INDEX_HTML = _STATIC / "index.html"
 _LOGIN_HTML = _STATIC / "login.html"
 _SETTINGS_HTML = _STATIC / "settings.html"
+_LOCATIONS_HTML = _STATIC / "locations.html"
 
 STATS_TICK = 30.0   # periodic stats doorbell; drives the "last frame age" health line
 
@@ -159,6 +167,10 @@ def _metrics_json(m) -> dict:
     }
 
 
+def _clamp(n: int, lo: int, hi: int) -> int:
+    return max(lo, min(int(n), hi))
+
+
 def _serialize_subscriber(s: Subscriber) -> dict:
     """Subscriber -> JSON dict. Note: emits ``ntfy_token_ref`` (a saved token's
     name), never an actual token - there is no token field to leak."""
@@ -175,6 +187,11 @@ def _serialize_subscriber(s: Subscriber) -> dict:
         "notify": s.notify_enabled,
         "active": s.active,
         "created_at": s.created_at.isoformat() if s.created_at else None,
+        # per-location alert preferences
+        "alert_types": list(s.alert_types),
+        "quiet_start": s.quiet_start,
+        "quiet_end": s.quiet_end,
+        "outlook_min_p": s.outlook_min_p,
     }
 
 
@@ -210,11 +227,18 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
             "the web UI needs FastAPI; install it with: pip install '.[api]'"
         ) from exc
 
-    from .auth import (SESSION_MAX_AGE, LoginLimiter, RequireSession,
-                       hash_password, session_secret, verify_password)
+    from pydantic import field_validator, model_validator
+
+    from .auth import (MAX_PASSWORD_LEN, MIN_PASSWORD_LEN, SESSION_COOKIE,
+                       SESSION_MAX_AGE, LoginLimiter, OriginGuard, RequireSession,
+                       SecurityHeaders, SessionRegistry, hash_password,
+                       session_secret, verify_password)
     from .events import EventBus
     if bus is None:
         bus = EventBus()
+    reader = store.reader()      # read-only connection for the GET endpoints
+    sessions = SessionRegistry(store, reader)
+    store.prune_sessions()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -227,6 +251,32 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
             watcher.cancel()
             store.on_change = None                   # stop publishing into a dead loop
             bus.close()
+            if reader is not store:
+                reader.close()
+
+    def _check_server(v: str) -> str:
+        v = v.strip()
+        err = ntfy_server_error(v)
+        if err is not None:
+            raise ValueError(f"ntfy server URL {err}")
+        return v.rstrip("/")
+
+    def _check_token_binding(server: str, token_ref: str | None) -> None:
+        """A token goes only to the origin it was saved for - refuse to wire
+        it to any other server (the send path enforces this too)."""
+        if not token_ref:
+            return
+        entry = store.get_ntfy_token(token_ref)
+        if entry is None:
+            return   # unknown name: alerts go unauthenticated (UI warns)
+        if entry["server"] is None:
+            raise HTTPException(status_code=422, detail=(
+                f"token {token_ref!r} isn't bound to a server yet - re-save it "
+                "under ntfy tokens with its server URL first"))
+        if entry["server"] != ntfy_origin(server):
+            raise HTTPException(status_code=422, detail=(
+                f"token {token_ref!r} is saved for {entry['server']}, not "
+                f"{ntfy_origin(server)} - use a token saved for this server"))
 
     class SubscriberIn(BaseModel):
         # Reject unknown fields so a stray `ntfy_token` (a secret) is a 422, not
@@ -244,6 +294,41 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         ntfy_token_ref: str | None = None
         units: Literal["metric", "imperial"] = "metric"
         active: bool = True
+        # Alert preferences. None/omitted = every kind; [] = push nothing
+        # (still tracked + on the map, like a watch-only location).
+        alert_types: list[Literal["outlook", "inbound", "update", "landed"]] | None = None
+        # quiet hours, "HH:MM" in the display timezone (blank = none); both or neither
+        quiet_start: str | None = None
+        quiet_end: str | None = None
+        # this location's outlook threshold (0-1); None = the global setting
+        outlook_min_p: float | None = Field(default=None, ge=0, le=1)
+
+        @field_validator("ntfy_server")
+        @classmethod
+        def _server(cls, v: str) -> str:
+            return _check_server(v)
+
+        @field_validator("ntfy_topic")
+        @classmethod
+        def _topic(cls, v: str) -> str:
+            if v and not NTFY_TOPIC_RE.fullmatch(v):
+                raise ValueError("ntfy topic must be 1-64 letters, digits, - or _")
+            return v
+
+        @field_validator("quiet_start", "quiet_end")
+        @classmethod
+        def _hhmm(cls, v: str | None) -> str | None:
+            if v is None or v == "":
+                return None
+            if not QUIET_TIME_RE.fullmatch(v):
+                raise ValueError("quiet hours must be HH:MM (24 h), e.g. 22:00")
+            return v
+
+        @model_validator(mode="after")
+        def _quiet_pair(self):
+            if (self.quiet_start is None) != (self.quiet_end is None):
+                raise ValueError("set both quiet-hours times, or neither")
+            return self
 
     class ActiveIn(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -259,20 +344,40 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         ntfy_topic: str = Field(min_length=1)  # a blank topic can't be tested
         ntfy_token_ref: str | None = None
 
+        @field_validator("ntfy_server")
+        @classmethod
+        def _server(cls, v: str) -> str:
+            return _check_server(v)
+
+        @field_validator("ntfy_topic")
+        @classmethod
+        def _topic(cls, v: str) -> str:
+            if not NTFY_TOPIC_RE.fullmatch(v):
+                raise ValueError("ntfy topic must be 1-64 letters, digits, - or _")
+            return v
+
     def _to_subscriber(p: SubscriberIn, sub_id: int | None = None) -> Subscriber:
         return Subscriber(
             id=sub_id, name=p.name, lat=p.lat, lon=p.lon, radius_km=p.radius_km,
             ntfy_server=p.ntfy_server, ntfy_topic=p.ntfy_topic,
             ntfy_token_ref=p.ntfy_token_ref or None, units=p.units, active=p.active,
+            alert_types=(ALERT_KINDS if p.alert_types is None
+                         else tuple(k for k in ALERT_KINDS if k in p.alert_types)),
+            quiet_start=p.quiet_start, quiet_end=p.quiet_end,
+            outlook_min_p=p.outlook_min_p,
         )
 
     app = FastAPI(title="tally-ho", docs_url="/api/docs",
                   openapi_url="/api/openapi.json", lifespan=lifespan)
-    # Session cookie first (outermost), then the guard that needs it. The
+    # Outermost first: security headers on everything, then the cross-site
+    # guard, then the session cookie, then the guard that needs it. The
     # signing secret persists in the DB, so sessions survive restarts.
-    app.add_middleware(RequireSession)
+    app.add_middleware(RequireSession, sessions=sessions)
     app.add_middleware(SessionMiddleware, secret_key=session_secret(store),
-                       max_age=SESSION_MAX_AGE, same_site="lax")
+                       session_cookie=SESSION_COOKIE, max_age=SESSION_MAX_AGE,
+                       same_site="lax", https_only=cfg.web.secure_cookies)
+    app.add_middleware(OriginGuard)
+    app.add_middleware(SecurityHeaders)
     # CSS/JS + vendored Leaflet; auth-exempt (see PUBLIC_PREFIX) so the login
     # page can load its stylesheet.
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
@@ -284,8 +389,14 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
 
     class LoginIn(BaseModel):
         model_config = ConfigDict(extra="forbid")
-        username: str = Field(min_length=1)
-        password: str
+        username: str = Field(min_length=1, max_length=64)
+        password: str = Field(max_length=MAX_PASSWORD_LEN)
+
+    class PasswordIn(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        current_password: str = Field(max_length=MAX_PASSWORD_LEN)
+        new_password: str = Field(min_length=MIN_PASSWORD_LEN,
+                                  max_length=MAX_PASSWORD_LEN)
 
     # ---- pages + auth ------------------------------------------------------
     @app.get("/", include_in_schema=False)
@@ -304,25 +415,56 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         return FileResponse(str(_SETTINGS_HTML), media_type="text/html",
                             headers={"Cache-Control": "no-store"})
 
+    @app.get("/locations", include_in_schema=False)
+    def locations_page():
+        # watched locations + their alert preferences + ntfy tokens; behind
+        # the login like /settings
+        return FileResponse(str(_LOCATIONS_HTML), media_type="text/html",
+                            headers={"Cache-Control": "no-store"})
+
+    def _check_password(username: str, password: str, key: str) -> bool:
+        """Verify under the limiter (429 when locked out). Unknown users verify
+        against a dummy hash so timing doesn't reveal which names exist."""
+        wait = limiter.begin(key)
+        if wait > 0:
+            raise HTTPException(status_code=429,
+                                detail=f"Too many failed attempts; retry in {wait:.0f}s")
+        ok = False
+        try:
+            stored = store.get_user_hash(username)
+            ok = verify_password(password, stored or dummy_hash) and stored is not None
+        finally:
+            limiter.finish(key, ok)
+        return ok
+
     @app.post("/api/login")
     def login(payload: LoginIn, request: Request):
         key = request.client.host if request.client else "?"
-        wait = limiter.retry_after(key)
-        if wait > 0:
-            raise HTTPException(status_code=429,
-                                detail=f"Too many failed logins; retry in {wait:.0f}s")
-        stored = store.get_user_hash(payload.username)
-        if not (verify_password(payload.password, stored or dummy_hash)
-                and stored is not None):
-            limiter.record_failure(key)
+        if not _check_password(payload.username, payload.password, key):
             raise HTTPException(status_code=401, detail="Invalid username or password")
-        limiter.reset(key)
-        request.session["user"] = payload.username
+        sessions.revoke(request.session.get("sid"))   # replace, don't stack
+        request.session.clear()
+        request.session["sid"] = sessions.create(payload.username)
         return {"ok": True, "user": payload.username}
 
     @app.post("/api/logout")
     def logout(request: Request):
+        sessions.revoke(request.session.get("sid"))   # the cookie dies everywhere
         request.session.clear()
+        return {"ok": True}
+
+    @app.post("/api/password")
+    def change_password(payload: PasswordIn, request: Request):
+        """Change the signed-in account's password and sign out every OTHER
+        session (a stolen cookie stops working; this browser stays in)."""
+        user = request.state.user
+        key = "pw:" + (request.client.host if request.client else "?")
+        if not _check_password(user, payload.current_password, key):
+            raise HTTPException(status_code=401, detail="Current password is wrong")
+        store.set_user_password(user, hash_password(payload.new_password))
+        n = sessions.revoke_all(user, keep=request.session.get("sid"))
+        log.info("password changed for %r via web UI; %d other session(s) "
+                 "signed out", user, n)
         return {"ok": True}
 
     @app.get("/api/config")
@@ -350,8 +492,8 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         age = heartbeat_age(cfg)
         return {
             "db_path": store.path,
-            "active_flights": len(store.active_flights()),
-            "subscribers": len(store.list_subscribers(active_only=False)),
+            "active_flights": len(reader.active_flights()),
+            "subscribers": len(reader.list_subscribers(active_only=False)),
             "last_frame_age_s": None if age is None else round(age, 1),
         }
 
@@ -390,9 +532,10 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
     @app.get("/api/flights")
     def flights(include_landed: bool = False, limit: int = 200):
         out = []
-        for r in store.recent_flights(limit=limit, include_landed=include_landed):
+        for r in reader.recent_flights(limit=_clamp(limit, 1, 1000),
+                                       include_landed=include_landed):
             row = dict(r)
-            row["prediction"] = store.latest_prediction(
+            row["prediction"] = reader.latest_prediction(
                 r["serial"], date.fromisoformat(r["launch_day"]))
             out.append(row)
         return out
@@ -408,11 +551,11 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         whole flown track) and the dashboard re-polls it every 15 s while the
         panel is open, so unchanged data revalidates as a bodyless 304 instead
         of re-downloading."""
-        flight = store.get_flight(serial, launch_day)
+        flight = reader.get_flight(serial, launch_day)
         if flight is None:
             raise HTTPException(status_code=404, detail="flight not found")
-        preds = store.predictions_for(serial, launch_day)  # oldest first
-        landing = store.get_landing(serial, launch_day)
+        preds = reader.predictions_for(serial, launch_day)  # oldest first
+        landing = reader.get_landing(serial, launch_day)
         if landing is not None:
             reference = "landing"
             ref_lat, ref_lon = landing["land_lat"], landing["land_lon"]
@@ -436,7 +579,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         # the track only for LANDED flights, whose track nothing else draws.
         # The observed burst point rides along for the overlay's burst marker.
         track = ([[t["lat"], t["lon"], t["alt"]]
-                  for t in store.track_for(serial, launch_day)]
+                  for t in reader.track_for(serial, launch_day)]
                  if flight["state"] == "LANDED" else [])
         payload = {
             "serial": serial,
@@ -464,8 +607,9 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         ``total`` is the full unpaged count so the dashboard can render page
         controls (the table grows without bound, so we ship a page at a time
         rather than the whole history)."""
-        return {"items": store.recent_alerts(limit=limit, offset=offset),
-                "total": store.count_alerts(), "limit": limit, "offset": offset}
+        limit, offset = _clamp(limit, 1, 500), max(0, offset)
+        return {"items": reader.recent_alerts(limit=limit, offset=offset),
+                "total": reader.count_alerts(), "limit": limit, "offset": offset}
 
     @app.delete("/api/alerts")
     def clear_alerts():
@@ -491,10 +635,11 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         download, site list, per-launch runs - with x-of-y counts) mirror the
         daemon so every open dashboard keeps its Recompute button state and
         busy tag honest, not just the tab that clicked."""
-        names = {s.id: s.name for s in store.list_subscribers(active_only=False)}
+        limit, offset = _clamp(limit, 1, 200), max(0, offset)
+        names = {s.id: s.name for s in reader.list_subscribers(active_only=False)}
         sites = []
         gfs_cycle = computed_at = None
-        for g in store.list_outlook_grouped(limit=limit, offset=offset):
+        for g in reader.list_outlook_grouped(limit=limit, offset=offset):
             rows = []
             for r in g["rows"]:
                 probs = sorted(
@@ -516,9 +661,11 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                 "rows": rows,
             })
         st = outlook_status() if outlook_status else {}
-        return {"busy": bool(st.get("busy")), "progress": st.get("progress"),
+        return {"enabled": bool(cfg.outlook.enabled),
+                "notify_probability": cfg.outlook.notify_probability,
+                "busy": bool(st.get("busy")), "progress": st.get("progress"),
                 "gfs_cycle": gfs_cycle, "computed_at": computed_at,
-                "sites": sites, "total": store.count_outlook_sites(),
+                "sites": sites, "total": reader.count_outlook_sites(),
                 "limit": limit, "offset": offset}
 
     @app.post("/api/outlook/refresh")
@@ -560,6 +707,8 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         ``burst_lat/lon/alt`` properties - the observed burst point (the track's
         apogee, once a burst was recorded) and the predicted one (from a
         pre-burst prediction) respectively - for the burst markers."""
+        landings_limit = _clamp(landings_limit, 0, 1000)
+        outlook_limit = _clamp(outlook_limit, 0, 5000)
         features = []
         # Current fix per active flight, for stitching the track/path lines to
         # the live marker below. The flight row updates every frame, but the
@@ -568,7 +717,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         # lines visibly trail/miss the marker.
         live_fix: dict[tuple, list] = {}
         flight_rows: dict[tuple, dict] = {}
-        for f in store.active_flights():
+        for f in reader.active_flights():
             flight_rows[(f["serial"], f["launch_day"])] = f
             if f["launch_lat"] is not None and f["launch_lon"] is not None:
                 features.append({
@@ -591,7 +740,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                     "state": f["state"], "alt": f["last_alt"],
                 },
             })
-        for tr in store.latest_tracks_for_active():
+        for tr in reader.latest_tracks_for_active():
             # track rows store [lat, lon, alt]; GeoJSON wants [lon, lat]
             coords = [[pt[1], pt[0]] for pt in tr["track"]]
             # extend to the live marker (the last kept breadcrumb trails it)
@@ -611,7 +760,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                 "geometry": {"type": "LineString", "coordinates": coords},
                 "properties": props,
             })
-        for pp in store.latest_paths_for_active():
+        for pp in reader.latest_paths_for_active():
             path = pp["path"]
             # re-anchor on the live marker: trim the points the sonde has
             # already flown past (see _trim_flown), then start the line at the
@@ -640,7 +789,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                 "geometry": {"type": "LineString", "coordinates": coords},
                 "properties": props,
             })
-        for p in store.latest_predictions_for_active():
+        for p in reader.latest_predictions_for_active():
             features.append({
                 "type": "Feature",
                 "geometry": {"type": "Point", "coordinates": [p["land_lon"], p["land_lat"]]},
@@ -649,7 +798,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                     "eta": p["land_eta"], "uncertainty_radius_km": p["uncertainty_radius_km"],
                 },
             })
-        for lnd in store.recent_landings(limit=landings_limit):
+        for lnd in reader.recent_landings(limit=landings_limit):
             features.append({
                 "type": "Feature",
                 "geometry": {"type": "Point", "coordinates": [lnd["land_lon"], lnd["land_lat"]]},
@@ -659,7 +808,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                     "detected_by": lnd["detected_by"],
                 },
             })
-        for s in store.list_subscribers(active_only=False):
+        for s in reader.list_subscribers(active_only=False):
             features.append({
                 "type": "Feature",
                 "geometry": {"type": "Point", "coordinates": [s.lon, s.lat]},
@@ -669,7 +818,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                     "notify": s.notify_enabled,
                 },
             })
-        for o in store.list_outlook(limit=outlook_limit):
+        for o in reader.list_outlook(limit=outlook_limit):
             # future-launch outlook: predicted landing + full simulated path,
             # on their own toggleable layer
             if o["land_lat"] is None or o["land_lon"] is None:
@@ -691,7 +840,10 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
                 features.append({
                     "type": "Feature",
                     "geometry": {"type": "LineString", "coordinates": coords},
-                    "properties": {"kind": "outlook_path", "site_id": o["site_id"]},
+                    # launch_time + p_max let the map draw only likely
+                    # launches' paths and pair a path with its marker
+                    "properties": {"kind": "outlook_path", "site_id": o["site_id"],
+                                   "launch_time": o["launch_time"], "p_max": p_max},
                 })
         return {"type": "FeatureCollection", "features": features}
 
@@ -704,7 +856,8 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         ``total`` the full count so the dashboard can page it."""
         from windfall.replay import accuracy_from_store, aggregate
 
-        results = accuracy_from_store(store, limit=window)
+        limit, offset = _clamp(limit, 1, 500), max(0, offset)
+        results = accuracy_from_store(reader, limit=_clamp(window, 1, 5000))
         flights = [{
             "serial": r.serial, "launch_day": r.launch_day,
             "truth_lat": r.truth_lat, "truth_lon": r.truth_lon,
@@ -725,7 +878,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
     # ---- watched-location (subscriber) CRUD ------------------------------
     @app.get("/api/subscribers")
     def list_subs(active_only: bool = False):
-        return [_serialize_subscriber(s) for s in store.list_subscribers(active_only=active_only)]
+        return [_serialize_subscriber(s) for s in reader.list_subscribers(active_only=active_only)]
 
     @app.get("/api/subscribers/{sub_id}")
     def get_sub(sub_id: int):
@@ -736,11 +889,13 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
 
     @app.post("/api/subscribers", status_code=201)
     def create_sub(payload: SubscriberIn):
+        _check_token_binding(payload.ntfy_server, payload.ntfy_token_ref)
         sid = store.add_subscriber(_to_subscriber(payload))
         return _serialize_subscriber(store.get_subscriber(sid))
 
     @app.put("/api/subscribers/{sub_id}")
     def update_sub(sub_id: int, payload: SubscriberIn):
+        _check_token_binding(payload.ntfy_server, payload.ntfy_token_ref)
         if not store.update_subscriber(_to_subscriber(payload, sub_id=sub_id)):
             raise HTTPException(status_code=404, detail="subscriber not found")
         return _serialize_subscriber(store.get_subscriber(sub_id))
@@ -760,8 +915,15 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
     # ---- ntfy tokens (write-only: a saved value never leaves the server) --
     class TokenIn(BaseModel):
         # The one place a raw secret is accepted, behind the session cookie.
+        # ``server`` binds it: the token is only ever sent to that origin.
         model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-        token: str = Field(min_length=1)
+        token: str = Field(min_length=1, max_length=512)
+        server: str = "https://ntfy.sh"
+
+        @field_validator("server")
+        @classmethod
+        def _server(cls, v: str) -> str:
+            return _check_server(v)
 
     def _valid_token_name(name: str) -> str:
         # Path-segment-safe and dropdown-friendly; same charset the UI enforces.
@@ -775,13 +937,14 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
     def list_tokens():
         """Saved-token metadata (name, last-4 hint, reference count) - values
         are never returned by any route."""
-        return store.list_ntfy_tokens()
+        return reader.list_ntfy_tokens()
 
     @app.put("/api/tokens/{name}")
     def put_token(name: str, payload: TokenIn):
-        """Save or replace a token. The daemon resolves tokens per send, so a
-        new/rotated value takes effect without a restart."""
-        store.set_ntfy_token(_valid_token_name(name), payload.token)
+        """Save or replace a token, bound to its ntfy server. The daemon
+        resolves tokens per send, so a new/rotated value takes effect without
+        a restart."""
+        store.set_ntfy_token(_valid_token_name(name), payload.token, payload.server)
         return next(t for t in store.list_ntfy_tokens() if t["name"] == name)
 
     @app.delete("/api/tokens/{name}")
@@ -805,6 +968,7 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
         from .notify import HttpNtfySink, NtfyMessage
 
         token_ref = payload.ntfy_token_ref or None
+        _check_token_binding(payload.ntfy_server, token_ref)
         # If no token is saved under that name, send unauthenticated (works for
         # public topics) and warn - rather than pretend a private topic is
         # reachable when live alerts would also lack the token.

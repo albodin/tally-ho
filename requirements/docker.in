@@ -1,0 +1,6 @@
+# Image deps; compile from the repo root (paths are cwd-relative):
+#   uv pip compile requirements/docker.in --universal --python-version 3.14 --generate-hashes --no-emit-package windfall --no-emit-package tallyho -o requirements/docker.txt
+./predictor[dem,gfs]
+.[ingest,dem,gfs,api]
+setuptools>=83
+wheel

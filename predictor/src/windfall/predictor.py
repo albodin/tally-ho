@@ -39,7 +39,8 @@ from .descent import DescentModel, fit_descent, shortcut_descent
 from .ensemble import _mean_point, _quantile, ensemble_descent, ensemble_preburst
 from .ensemble_vec import ensemble_descent_vec, ensemble_preburst_vec, preburst_landings_vec
 from .geo import haversine_km, normalize_lon
-from .integrator import WindFn, integrate_ascent, integrate_descent
+from .integrator import (WindFn, ascent_reaches_burst, integrate_ascent,
+                         integrate_descent)
 from .models import FlightState, Prediction, PredictionSource
 from .profile import FlightProfile, bias_corrected_wind_fn, blended_wind_fn
 from .tracker import Flight
@@ -235,6 +236,14 @@ class Predictor:
             or (flight.last_vrate if (flight.last_vrate and flight.last_vrate > 0) else None)
             or 5.0
         )
+        if not ascent_reaches_burst(flight.last_alt, burst_alt, ascent_rate,
+                                    self.cfg.integrator):
+            # Not climbing like a released balloon (pad GPS noise, a stalled
+            # floater): the ascent would run out its budget mid-climb and the
+            # stop point would masquerade as the burst - publish nothing.
+            log.debug("%s: ascent rate %.2f m/s can't reach burst at %.0f m; "
+                      "no pre-burst estimate", flight.serial, ascent_rate, burst_alt)
+            return None
         ascent_path: list = []
         b_lat, b_lon, t_ascent = integrate_ascent(
             lat=flight.last_lat, lon=flight.last_lon, alt=flight.last_alt,

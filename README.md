@@ -35,7 +35,7 @@ pip install -e ./predictor      # the prediction engine (`windfall`)
 pip install -e ".[dev]"         # the service + tests; add ingest,dem,gfs,api as needed
 pytest                          # offline; engine tests: (cd predictor && pytest)
 
-tallyho token set alice         # ntfy bearer token, prompted (private topics only)
+tallyho token set alice --server https://ntfy.sh   # ntfy bearer token, prompted (private topics only)
 tallyho subscriber add --name alice --lat 45.0 --lon 7.0 --radius 30 \
     --ntfy-server https://ntfy.sh --ntfy-topic alice-sondes --token-ref alice
 tallyho run                     # dashboard at http://127.0.0.1:8080 (api extra)
@@ -57,12 +57,16 @@ docker compose up -d --build        # or the published image: uncomment TALLYHO_
 ```
 
 Open `http://<host>:8080` - the first-run wizard creates your account, picks
-the wind/terrain sources, and starts the pipeline. The GFS/HRRR and DEM caches
-fill themselves in-process. Volumes: `data/` (SQLite + `config.toml`), `dem/`,
-`gfs/`, `hrrr/`.
+the wind/terrain sources, and starts the pipeline. It asks for a one-time
+setup code printed to the log (`docker compose logs tallyho`). The GFS/HRRR
+and DEM caches fill themselves in-process. Volumes: `data/` (SQLite +
+`config.toml`), `dem/`, `gfs/`, `hrrr/`.
 
 Sessions travel plain HTTP, so a LAN bind is fine as-is; put a TLS reverse
-proxy in front for anything wider.
+proxy in front for anything wider (set `TALLYHO_BIND=127.0.0.1` in `.env` and
+`[web] secure_cookies = true`). The container runs read-only with every
+capability dropped except the four its entrypoint needs. Forgot the password?
+`docker compose exec tallyho tallyho passwd`.
 
 ## Configuration
 
@@ -77,10 +81,13 @@ future-launch outlook is the one feature left off by default - it pulls its
 own extended-horizon GFS files, so turn on `[outlook] enabled` once you know
 you want it.
 
-ntfy bearer tokens (private topics only) are saved in the web UI's **ntfy
-tokens** panel or with `tallyho token set NAME`; a watched location references
-a token by name. Tokens are write-only: no API response or page ever shows a
-saved value (only its last 4 characters).
+Watched locations, their alert preferences (alert types, quiet hours, outlook
+threshold) and ntfy tokens live on the web UI's **Locations & alerts** page.
+ntfy bearer tokens (private topics only) are saved there or with
+`tallyho token set NAME --server URL`; a watched
+location references a token by name. Tokens are write-only - no API response
+or page ever shows a saved value (only its last 4 characters) - and bound to
+their server: a token is only ever sent to the ntfy server it was saved for.
 
 ## Accuracy
 

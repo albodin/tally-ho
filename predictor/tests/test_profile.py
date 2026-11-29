@@ -292,3 +292,16 @@ def test_blended_wind_fn_batch_shared_close_to_scalar():
     bu2, bv2 = wind.batch(lats, lons, alts, 0.0, shared=True, grounds=np.zeros(60))
     assert np.allclose(bu1, bu2, atol=1e-12)
     assert np.allclose(bv1, bv2, atol=1e-12)
+
+
+def test_profile_json_roundtrip_keeps_gap_fill():
+    from windfall.profile import FlightProfile
+
+    p = FlightProfile(bin_size_m=150.0, gap_fill_m=1234.0)
+    p.add_sample(1000.0, 5.0, 1.0)
+    assert FlightProfile.from_json(p.to_json()).gap_fill_m == 1234.0
+    # the live config wins over what was saved (it's configuration, not data)
+    assert FlightProfile.from_json(p.to_json(), gap_fill_m=900.0).gap_fill_m == 900.0
+    # profiles saved before gap_fill_m was stored still load
+    legacy = {"bin_size_m": 150.0, "bins": p.to_json()["bins"]}
+    assert FlightProfile.from_json(legacy, gap_fill_m=777.0).gap_fill_m == 777.0

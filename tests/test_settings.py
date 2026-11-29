@@ -373,3 +373,32 @@ def test_trigger_restart_sends_sigint(monkeypatch):
         import time
         time.sleep(0.01)
     assert calls == [(os.getpid(), signal.SIGINT)]
+
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_numbers_rejected(bad):
+    """Python's JSON parser accepts NaN/Infinity, and NaN slips past every
+    range comparison - a NaN health_stale_seconds would make the healthcheck
+    permanently stale."""
+    changed, errors = validate_update(Config(), {"health_stale_seconds": bad,
+                                                 "predict.workers": bad})
+    assert set(errors) == {"health_stale_seconds", "predict.workers"}
+    assert changed == {}
+
+
+def test_engine_sanity_rules_apply_to_edits():
+    """The UI must not save a file the next start would refuse to load."""
+    changed, errors = validate_update(Config(), {"integrator.dt_seconds": 0})
+    assert "integrator.dt_seconds" in errors
+    changed, errors = validate_update(Config(), {"descent.b_min": 1e9})
+    assert errors and all("b_min" in m for m in errors.values())
+
+
+def test_new_hardening_knobs_are_editable():
+    specs = {s.dotted: s for s in settings_meta.field_specs()}
+    assert specs["web.secure_cookies"].restart_required
+    for key in ("ingest.max_future_seconds", "ingest.stall_reconnect_seconds",
+                "history_retention_days"):
+        assert not specs[key].restart_required, key   # read live
+        assert specs[key].minimum == 0, key

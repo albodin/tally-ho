@@ -30,8 +30,12 @@ docker compose exec -T tallyho tallyho dem-tiles | while read -r tile; do
     continue
   fi
   echo "fetch $tile"
-  if ! curl -fsSL "$BUCKET/$tile/$tile.tif" -o "$out"; then
+  # .part + rename: an interrupted download never leaves a truncated .tif
+  # that the "have" check above would then skip forever
+  if curl -fsSL "$BUCKET/$tile/$tile.tif" -o "$out.part"; then
+    mv -f "$out.part" "$out"
+  else
     echo "skip  $tile (ocean-only tile - no DEM; falls back to sea level)"
-    rm -f "$out"
+    rm -f "$out.part"
   fi
 done

@@ -147,7 +147,7 @@ def test_store_change_events_match_the_mapping_table():
     assert fired(store.clear_alerts) == ["alerts"]
 
     # tokens
-    assert fired(lambda: store.set_ntfy_token("n", "tok")) == ["tokens"]
+    assert fired(lambda: store.set_ntfy_token("n", "tok", "https://ntfy.sh")) == ["tokens"]
     assert fired(lambda: store.delete_ntfy_token("n")) == ["tokens"]
 
     # deliberately unmapped (no UI surface): must fire nothing

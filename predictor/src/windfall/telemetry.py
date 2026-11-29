@@ -8,6 +8,7 @@ frames missing the mandatory fields.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 
 from .geo import normalize_lon
@@ -18,6 +19,24 @@ from .models import Frame
 # temperature, velocity, pressure, lat/lon - reaches this magnitude, so the
 # single threshold is safe across all fields.
 SENTINEL_THRESHOLD = -9990.0
+
+# Serials are untrusted (anyone can upload to SondeHub) and flow into ntfy
+# headers (the track-action URL), URLs and corpus filenames. Every real
+# radiosonde serial fits this charset (S1234567, D21012345, IMET54-55067143,
+# MRZ-5667-39155); anything else - separators like ``;``/``,``/``/``,
+# whitespace, control characters, non-ASCII - is rejected at the door, which is
+# the single gate that keeps header/action injection and path traversal out.
+SERIAL_RE = re.compile(r"[A-Za-z0-9._-]{1,48}")
+
+# Plausible radiosonde altitude envelope (m AMSL). Below the Dead Sea shore or
+# above any balloon's reach is a corrupt fix; letting one through would seed
+# the tracker's max altitude and can force a false burst.
+ALT_MIN_M = -500.0
+ALT_MAX_M = 60_000.0
+
+# Free-text descriptor fields (type/subtype) end up in notification titles.
+_TEXT_MAX = 32
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 class FrameError(ValueError):
@@ -32,7 +51,7 @@ def coerce_float(value: object) -> float | None:
         return None
     try:
         f = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # Overflow: a 400-digit JSON int
         return None
     if f != f or f in (float("inf"), float("-inf")):  # NaN / inf
         return None
@@ -63,11 +82,13 @@ def parse_datetime(value: object) -> datetime | None:
         s = s[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(s)
-    except ValueError:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        # OverflowError: an offset pushing year 1 / 9999 out of range
+        # ("0001-01-01T00:00:00+01:00") - must not escape a non-raising parse
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def parse_frame(msg: dict) -> Frame:
@@ -77,10 +98,14 @@ def parse_frame(msg: dict) -> Frame:
     (the spec's "reliably present" set). Optional fields become None on absence or
     sentinel.
     """
+    if not isinstance(msg, dict):
+        raise FrameError("frame is not an object")
     serial = msg.get("serial")
     if not isinstance(serial, str) or not serial.strip():
         raise FrameError("missing/invalid serial")
     serial = serial.strip()
+    if not SERIAL_RE.fullmatch(serial):
+        raise FrameError(f"invalid serial {serial[:64]!r}")
 
     lat = coerce_float(msg.get("lat"))
     lon = coerce_float(msg.get("lon"))
@@ -89,6 +114,10 @@ def parse_frame(msg: dict) -> Frame:
         raise FrameError(f"missing lat/lon/alt for {serial}")
     if not (-90.0 <= lat <= 90.0):
         raise FrameError(f"lat out of range: {lat}")
+    if not (-180.0 <= lon <= 360.0):   # 0-360 longitudes normalise below
+        raise FrameError(f"lon out of range: {lon}")
+    if not (ALT_MIN_M <= alt <= ALT_MAX_M):
+        raise FrameError(f"alt out of range for {serial}: {alt}")
     lon = normalize_lon(lon)
 
     dt = parse_datetime(msg.get("datetime"))
@@ -103,8 +132,8 @@ def parse_frame(msg: dict) -> Frame:
         t=dt.timestamp(),
         dt=dt,
         frame=coerce_int(msg.get("frame")),
-        type=_str(msg.get("type")),
-        subtype=_str(msg.get("subtype")),
+        type=_label(msg.get("type")),
+        subtype=_label(msg.get("subtype")),
         manufacturer=_str(msg.get("manufacturer")),
         software_name=_str(msg.get("software_name")),
         uploader_callsign=_str(msg.get("uploader_callsign")),
@@ -121,12 +150,26 @@ def parse_frame(msg: dict) -> Frame:
     )
 
 
-def try_parse_frame(msg: dict) -> Frame | None:
-    """Non-raising variant for stream ingest - returns None on bad frames."""
+def try_parse_frame(msg: object) -> Frame | None:
+    """Non-raising variant for stream ingest - returns None on bad frames.
+
+    The stream is untrusted, so "non-raising" is a hard guarantee: anything a
+    hostile or corrupt frame can provoke in the coercion funnel (type errors,
+    overflows) maps to None rather than escaping into the consumer loop."""
     try:
-        return parse_frame(msg)
-    except FrameError:
+        return parse_frame(msg)  # type: ignore[arg-type]
+    except (FrameError, TypeError, ValueError, OverflowError, AttributeError):
         return None
+
+
+def _label(value: object) -> str | None:
+    """A short descriptor (sonde type/subtype) that ends up in alert titles:
+    control characters stripped, capped at ``_TEXT_MAX`` chars."""
+    s = _str(value)
+    if s is None:
+        return None
+    s = _CONTROL_RE.sub("", s).strip()[:_TEXT_MAX].strip()
+    return s or None
 
 
 def _str(value: object) -> str | None:

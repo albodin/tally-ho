@@ -534,6 +534,8 @@ class OutlookWorker:
                          "(cycle %s covers to %s)", len(launches) - len(todo),
                          cycle.isoformat(), max_valid.isoformat())
             rows = self._predict_all(cfg, source, todo, subs, cycle, now)
+            if self._stop.is_set():
+                return None   # interrupted by stop(): a partial sweep must not replace the table
             log.info("outlook: %d candidate launch(es) predicted", len(rows))
             return rows
         finally:
@@ -563,6 +565,11 @@ class OutlookWorker:
 
         def one(i: int) -> None:
             nonlocal done
+            # stop(): the rest of the queued sweep becomes no-ops, so shutdown
+            # (and a settings-UI restart) isn't held hostage by it - at
+            # interpreter exit, pool threads still drain every queued item
+            if self._stop.is_set():
+                return
             site, launch = todo[i]
             lp = self._predict_one(cfg, source, site, launch, cycle)
             if lp is not None:
@@ -627,20 +634,26 @@ class OutlookWorker:
         jobs = [(site, launch, cycle) for site, launch in todo]
         chunk = max(1, total // (w * 4))
         # spawn, never fork: the app process is full of threads by now
-        with ProcessPoolExecutor(
+        pool = ProcessPoolExecutor(
             max_workers=w,
             mp_context=multiprocessing.get_context("spawn"),
             initializer=outlook_proc.init_worker,
             # workers split the cache budgets so the pool as a whole stays
             # within the configured MBs instead of multiplying them by w
             initargs=(split_worker_budgets(cfg, w),),
-        ) as pool:
+        )
+        try:
             for i, lp in enumerate(pool.map(outlook_proc.predict_in_worker, jobs,
                                             chunksize=chunk)):
+                if self._stop.is_set():
+                    break    # finally: drop the queued chunks, don't wait
                 if lp is not None:
                     site, launch = todo[i]
                     results[i] = self._row(site, launch, lp, subs, cycle, now)
                 self._set_progress("predict", i + 1, total)
+        finally:
+            stopping = self._stop.is_set()
+            pool.shutdown(wait=not stopping, cancel_futures=stopping)
 
     def _predict_one(self, cfg: Config, source, site: LaunchSite,
                      launch: datetime, cycle: datetime) -> LaunchPrediction | None:

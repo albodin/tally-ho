@@ -25,11 +25,20 @@ from .models import Frame
 log = logging.getLogger(__name__)
 
 
-def merge_history(raw: list[dict] | None, live: list[Frame], serial: str) -> list[Frame]:
+def merge_history(raw: list[dict] | None, live: list[Frame], serial: str,
+                  max_gap_seconds: float | None = None) -> list[Frame]:
     """Parse fetched history into Frames (oldest first, one per timestamp) and
     splice in the ``live`` frames heard while the fetch ran - only those newer
     than the history's tail, so nothing is double-counted. Pure, so the merge
-    logic tests offline."""
+    logic tests offline.
+
+    SondeHub returns *everything* it has for a serial, and serials get reused
+    (a recovered sonde relaunched, a test unit left transmitting): a fetch can
+    reach back months. With ``max_gap_seconds`` the result keeps only the
+    trailing run of frames - it is cut at the last silence longer than that -
+    so an older flight's ascent and burst can't be glued onto today's
+    (W1731199 pulled history back to July and was shown descending while it
+    climbed)."""
     frames = [f for f in (try_parse_frame(m) for m in raw or [])
               if f is not None and f.serial == serial]
     frames.sort(key=lambda f: f.t)
@@ -39,6 +48,16 @@ def merge_history(raw: list[dict] | None, live: list[Frame], serial: str) -> lis
             merged.append(f)
     last_t = merged[-1].t if merged else float("-inf")
     merged.extend(sorted((f for f in live if f.t > last_t), key=lambda f: f.t))
+    if max_gap_seconds is not None and max_gap_seconds > 0:
+        for i in range(len(merged) - 1, 0, -1):
+            if merged[i].t - merged[i - 1].t > max_gap_seconds:
+                dropped = i
+                log.info("%s: history has a %.1f h silence before %s - keeping "
+                         "only the %d frame(s) after it (dropped %d older)",
+                         serial, (merged[i].t - merged[i - 1].t) / 3600.0,
+                         merged[i].dt, len(merged) - dropped, dropped)
+                merged = merged[dropped:]
+                break
     return merged
 
 

@@ -8,10 +8,11 @@ pipeline is exercisable without a network connection.
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from windfall.climatology import Climatology
@@ -22,9 +23,10 @@ from .geofence import build_capture_roi, in_capture_roi
 from windfall.geo import haversine_km
 from windfall.gfs import download_gfs_cycle
 from windfall.hrrr import download_hrrr_cycle, make_wind_source
-from .ingest import DropOldestQueue, SondeHubStream, TelemetryProcessor, raw_in_scope
+from .ingest import (DropOldestQueue, ErrorThrottle, SondeHubStream,
+                     TelemetryProcessor, raw_in_scope)
 from .models import Frame, FlightState
-from .notify import AlertManager, HttpNtfySink, NtfySink
+from .notify import AlertManager, HttpNtfySink, NtfySink, QueuedNtfySink
 from .outlook import OutlookWorker
 from .predict_worker import PredictWorker
 from windfall.predictor import GFSWindSource, Predictor
@@ -32,6 +34,11 @@ from .store import Store
 from windfall.tracker import FlightTracker, TrackerEvent
 
 log = logging.getLogger(__name__)
+
+# A climbing flight with no prediction yet checks for AIRBORNE (an outlook
+# launch now in the air) this long after it was first heard - normally its
+# first pre-burst prediction carries the check much sooner.
+AIRBORNE_FALLBACK_DELAY = timedelta(minutes=10)
 
 # A pending silence-recovery fetch holds its flight out of the timeout sweep;
 # past this age the hold is abandoned (a wedged fetch worker must not keep
@@ -47,6 +54,22 @@ _INGEST_BACKLOG_SHED = 5_000
 # after this long without an arrival - flights last hours, so anything quiet
 # this long is done transmitting or long out of scope.
 _REORDER_IDLE_EVICT_SECONDS = 900.0
+
+# MQTT → consumer hand-off bound. A raw frame dict is ~3.5 KB, so this caps the
+# queue near 90 MB; at the consumer's ~1-2k frames/s it is still 10-20 s of
+# backlog - past that, keeping older frames buys nothing (DropOldestQueue
+# keeps the newest; silence recovery re-fetches gaps from SondeHub).
+_INGEST_QUEUE_MAX = 25_000
+
+# The maintenance tick is deferred while ingest is backlogged (see run()), but
+# never more than this many times in a row: under sustained overload the
+# timeouts/ROI drops/evictions it runs are what keep the tracked set - and so
+# the admitted frame rate - from growing without bound.
+_MAX_DEFERRED_TICKS = 8
+
+# History retention runs at most this often (it is a few cheap DELETEs, but
+# there is no reason to look every tick).
+_RETENTION_EVERY_SECONDS = 3600.0
 
 
 class App:
@@ -88,9 +111,18 @@ class App:
             # this receiver's own flight history
             climatology=Climatology(self.store),
         )
-        self.alerts = AlertManager(cfg, self.store, sink or HttpNtfySink(
-            timeout=cfg.notify.request_timeout_seconds,
-            token_lookup=self.store.get_ntfy_token))
+        # ntfy sends: until run() starts the sender thread they go out inline
+        # (tests/replay stay deterministic); live, they're queued so a slow
+        # ntfy server never stalls the consumer, and transient failures retry.
+        self._sender: QueuedNtfySink | None = None
+        if sink is None:
+            sink = self._sender = QueuedNtfySink(HttpNtfySink(
+                timeout=cfg.notify.request_timeout_seconds,
+                token_lookup=self.store.get_ntfy_token))
+        self.alerts = AlertManager(cfg, self.store, sink)
+        # per-frame failures are logged at a bounded rate (see on_frames)
+        self._frame_errors = ErrorThrottle(log, "frame processing")
+        self._retention_due = 0.0
         # Prediction offload: in live runs (run()) the predictor executes on a
         # pool of worker threads (predict.workers) so heavy events can't starve
         # frame ingest, and one slow prediction can't queue every other
@@ -120,6 +152,10 @@ class App:
         self._backfill = HistoryFetcher(cfg.ingest, fetch_fn=backfill_fetch_fn)
         self._backfill_requested: set[tuple] = set()
         self._backfill_buffer: dict[str, list[Frame]] = {}
+        # flights already checked against the outlook alerts a location got
+        # (AIRBORNE: "the launch you were warned about is up") - see
+        # _check_airborne; the alert de-dup row makes it once-ever regardless
+        self._airborne_checked: set[tuple] = set()
         self._recovery_requested: set[tuple] = set()
         self._recovery_pending: dict[str, datetime] = {}   # serial → requested at
         # Future-launch outlook: ensemble runs for the next horizon_days of
@@ -190,7 +226,14 @@ class App:
     # ---- frame processing -------------------------------------------------
     def on_frames(self, frames: list[Frame]) -> None:
         for f in frames:
-            self.process_frame(f)
+            # One frame that trips a bug (or a bad DEM tile, or a store error)
+            # costs that frame, not the whole daemon: unguarded, the exception
+            # would unwind run() and the same flight would crash-loop the
+            # restarted container.
+            try:
+                self.process_frame(f)
+            except Exception:  # noqa: BLE001
+                self._frame_errors.report(f"{f.serial} at t={f.t:.0f}")
         self._tracked_serials = self.tracker.active_serials()
 
     def process_frame(self, frame: Frame) -> None:
@@ -223,6 +266,13 @@ class App:
             self._record_landing(flight, now=flight.last_seen, detected_by="telemetry")
             self.alerts.handle_landed(flight, self._subscribers, now=flight.last_seen)
             return
+
+        if (flight.state in (FlightState.ASCENT, FlightState.FLOAT)
+                and flight.first_seen is not None and flight.last_seen is not None
+                and flight.last_seen - flight.first_seen >= AIRBORNE_FALLBACK_DELAY):
+            # no prediction arrived to carry the AIRBORNE check (e.g. pre-burst
+            # predictions unavailable): check without one
+            self._check_airborne(flight)
 
         if flight.state == FlightState.LANDED and flight.landed_by_timeout:
             # Late ground pings on a timeout-landed flight: keep the recorded
@@ -343,10 +393,28 @@ class App:
                 continue
             self.store.save_prediction(pred)
             n += 1
+            self._check_airborne(flight, pred)
             if kind == "descent" and flight.state == FlightState.DESCENT:
                 self.alerts.handle_prediction(flight, pred, self._subscribers,
                                               now=flight.last_seen)
         return n
+
+    def _check_airborne(self, flight, pred=None) -> None:
+        """Once per flight with a known launch site: tell locations that got an
+        outlook heads-up for this launch that it is now in the air (with its
+        first prediction when one is at hand). A flight first heard mid-air
+        gets its launch site from the history rebuild, then checks here on its
+        next prediction."""
+        key = (flight.serial, flight.launch_day)
+        if key in self._airborne_checked or flight.launch_lat is None:
+            return
+        if flight.state == FlightState.ASCENT and (flight.last_vrate or 0.0) < 1.0:
+            return   # still on the pad (powered up before release): not "up" yet
+        if len(self._airborne_checked) > 4096:
+            self._airborne_checked.clear()
+        self._airborne_checked.add(key)
+        self.alerts.handle_airborne(flight, self._subscribers, prediction=pred,
+                                    now=flight.last_seen)
 
     def apply_backfills(self) -> int:
         """Drain completed history fetches and rebuild their flights. Runs on
@@ -378,7 +446,9 @@ class App:
         flight = self.tracker.get(serial)
         if flight is None or flight.state == FlightState.LANDED:
             return False   # dropped (ROI) or resolved while the fetch ran
-        frames = merge_history(raw, live, serial)
+        frames = merge_history(
+            raw, live, serial,
+            max_gap_seconds=self.cfg.ingest.backfill_max_gap_hours * 3600.0)
         if not frames:
             return False
         starts_earlier = flight.first_seen is None or frames[0].dt < flight.first_seen
@@ -403,6 +473,12 @@ class App:
                     landed = False   # replay can span a reused serial's older flight
                 if TrackerEvent.LANDED in events:
                     landed = True
+            if fl.serial == serial and fl.launch_day != flight.launch_day:
+                # the true launch date differs from the provisional key (first
+                # heard after 00Z): carry the alert de-dup rows across, or the
+                # pass below would re-send INBOUND/UPDATE pushes
+                self.store.rekey_flight_records(serial, flight.launch_day,
+                                                fl.launch_day)
 
         if landed:
             # the history shows it already came down - close the loop now
@@ -490,6 +566,34 @@ class App:
                                      detected_by="timeout")
                 self.alerts.handle_landed(flight, self._subscribers, now=now)
         self._tracked_serials = self.tracker.active_serials()
+        self.apply_retention(now)
+
+    def _stream_clock(self) -> datetime | None:
+        """Where the consumer has got to in the stream: the median last_seen
+        of the airborne flights (robust to one sonde with a bad clock), never
+        past wall-clock now. None when nothing is airborne."""
+        seen = sorted(f.last_seen for f in self.tracker.flights.values()
+                      if f.state != FlightState.LANDED and f.last_seen is not None)
+        if not seen:
+            return None
+        return min(seen[len(seen) // 2], datetime.now(timezone.utc))
+
+    def apply_retention(self, now: datetime | None = None) -> int:
+        """Prune old finished flights' time series (``history_retention_days``;
+        0 = keep everything). At most hourly, and bounded per call - a backlog
+        on a years-old database drains over a few runs rather than holding the
+        write lock. Returns the number of flights pruned."""
+        days = self.cfg.history_retention_days
+        mono = time.monotonic()
+        if days <= 0 or mono < self._retention_due:
+            return 0
+        self._retention_due = mono + _RETENTION_EVERY_SECONDS
+        now = now or datetime.now(timezone.utc)
+        n = self.store.prune_history(now - timedelta(days=days))
+        if n:
+            log.info("history retention: pruned the time series of %d flight(s) "
+                     "last heard over %g days ago", n, days)
+        return n
 
     def _record_landing(self, flight, now: datetime | None, detected_by: str) -> None:
         """Persist the actual landing position as accuracy ground truth."""
@@ -600,7 +704,11 @@ class App:
             return
         path = Path(self.cfg.health_file)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(last.isoformat())
+        # temp + rename: a concurrent /api/health read must never see the
+        # truncated-then-rewritten file (empty → "stale" → a spurious 503)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(last.isoformat())
+        os.replace(tmp, path)
 
     # ---- in-app GFS downloader --------------------------
     def start_gfs_downloader(self) -> bool:
@@ -664,7 +772,8 @@ class App:
             self._dem_kick.clear()
             try:
                 if download_dem_tiles(self.cfg.dem, self._capture_box,
-                                      skip=self._dem_absent):
+                                      skip=self._dem_absent,
+                                      should_stop=self._gfs_stop.is_set):
                     # new tiles on disk: rebuild the ground model so the
                     # tracker/predictor see real terrain from the next lookup
                     self.ground_fn.reload()
@@ -676,7 +785,7 @@ class App:
         cadence = max(600.0, self.cfg.hrrr.download_cadence_hours * 3600.0)
         while not self._gfs_stop.is_set():
             try:
-                download_hrrr_cycle(self.cfg)
+                download_hrrr_cycle(self.cfg, should_stop=self._gfs_stop.is_set)
             except Exception:  # noqa: BLE001 - never let the timer thread die
                 log.exception("HRRR download cycle failed")
             if self._gfs_stop.wait(cadence):
@@ -687,7 +796,8 @@ class App:
         while not self._gfs_stop.is_set():
             self._gfs_kick.clear()
             try:
-                download_gfs_cycle(self.cfg, self._capture_box)
+                download_gfs_cycle(self.cfg, self._capture_box,
+                                   should_stop=self._gfs_stop.is_set)
             except Exception:  # noqa: BLE001 - never let the timer thread die
                 log.exception("GFS download cycle failed")
             self._gfs_kick.wait(cadence)   # cadence, or an ROI-change kick
@@ -728,7 +838,8 @@ class App:
                             product=oc.gfs_product,
                             dest=oc.gfs_path or self.cfg.gfs.path,
                             keep_hours=oc.gfs_keep_hours,
-                            progress_cb=self._outlook_dl_tick)
+                            progress_cb=self._outlook_dl_tick,
+                            should_stop=self._gfs_stop.is_set)
                     finally:
                         self._outlook_dl_progress = None
                         self._ring_outlook_progress()
@@ -776,8 +887,9 @@ class App:
         does all parsing/tracking + store writes/alerts + maintenance.
         Predictions compute on the PredictWorker pool (so a heavy event can't
         starve ingest) and are applied here via apply_predictions()."""
-        raw_q = DropOldestQueue(maxsize=200_000)
+        raw_q = DropOldestQueue(maxsize=_INGEST_QUEUE_MAX)
         processor = TelemetryProcessor(self.cfg.ingest, on_frames=self.on_frames)
+        enqueue_errors = ErrorThrottle(log, "ingest prefilter")
 
         def enqueue(msg: dict) -> None:
             # MQTT-thread prefilter: the firehose is global, our interest is
@@ -785,9 +897,13 @@ class App:
             # the raw dict, so the consumer (full parse + reorder per frame)
             # only ever sees frames that can matter. The box/serials
             # attributes are reassigned whole on the consumer thread; reading
-            # them here is an atomic reference read.
-            if self.admit_raw(msg):
-                raw_q.put(msg)
+            # them here is an atomic reference read. Runs on paho's thread,
+            # so it must never raise.
+            try:
+                if self.admit_raw(msg):
+                    raw_q.put(msg)
+            except Exception:  # noqa: BLE001
+                enqueue_errors.report("raw message")
 
         stream = SondeHubStream(enqueue, self.cfg.ingest)
         t = threading.Thread(target=stream.run_forever, name="sondehub", daemon=True)
@@ -797,6 +913,8 @@ class App:
         # editor can hot-toggle backfill without a thread-start path
         self._backfill.start()
         self._outlook.start()
+        if self._sender is not None:
+            self._sender.start()
         self._predict.start(
             self.cfg.predict.workers,
             proc_cfg=self.cfg if self.cfg.predict.pool == "processes" else None)
@@ -809,6 +927,7 @@ class App:
         last_tick = 0.0
         last_predict = 0.0
         last_reload = time.monotonic()
+        deferred_ticks = 0
         try:
             while True:
                 self._drain_burst(processor, raw_q)
@@ -823,10 +942,23 @@ class App:
                     # queue - a descent got expired mid-air that way
                     # (26004618, 2026-07-13). Defer maintenance until caught up.
                     backlog = raw_q.qsize()
-                    if backlog > _INGEST_BACKLOG_SHED:
+                    if backlog > _INGEST_BACKLOG_SHED and deferred_ticks < _MAX_DEFERRED_TICKS:
+                        deferred_ticks += 1
                         log.warning("ingest backlog %d; deferring maintenance tick",
                                     backlog)
+                    elif backlog > _INGEST_BACKLOG_SHED:
+                        # sustained overload: run maintenance anyway, but judge
+                        # silence on the stream's own clock - wall-clock would
+                        # expire flights whose frames are merely still queued
+                        log.warning("ingest still backlogged (%d) after %d deferred "
+                                    "ticks; running maintenance on stream time",
+                                    backlog, deferred_ticks)
+                        deferred_ticks = 0
+                        stream_now = self._stream_clock()
+                        if stream_now is not None:
+                            self.tick(now=stream_now)
                     else:
+                        deferred_ticks = 0
                         self.tick()
                     # safe even while backlogged: only touches serials whose
                     # frames stopped ARRIVING (wall clock at push), which a
@@ -854,3 +986,8 @@ class App:
             self._predict.stop()
             self.stop_gfs_downloader()
             self.stop_web_server()
+            if self._web_thread is not None:   # let in-flight requests finish
+                self._web_thread.join(timeout=4.0)
+            if self._sender is not None:
+                self._sender.stop()   # give queued alerts a few seconds
+            self.store.close()
