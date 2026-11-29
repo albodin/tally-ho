@@ -9,6 +9,7 @@ from tallyho.config import Config
 from tallyho.models import AlertType, FlightState, Subscriber
 from tallyho.notify import FakeNtfySink
 from tallyho.store import Store
+from tallyho.web import heartbeat_age
 from windfall.telemetry import parse_frame
 from tests.conftest import fast_ensemble_cfg, simulate_flight
 
@@ -463,6 +464,32 @@ def test_health(store):
     assert abs((datetime.now(timezone.utc) - app.last_frame_at).total_seconds()) < 5
     assert app.healthy()
     assert not app.healthy(now=app.last_frame_at + timedelta(seconds=10_000))
+
+
+def test_health_counts_out_of_roi_stream_traffic(store, tmp_path):
+    """Messages dropped by the ROI prefilter still count as stream activity,
+    so health stays fresh while nothing is aloft in the ROI."""
+    cfg = Config()
+    cfg.health_file = str(tmp_path / "heartbeat")
+    app = App(cfg, store=store, sink=FakeNtfySink())
+    app.reload_subscribers()
+    assert not app.healthy()
+    app.write_heartbeat()                     # nothing heard yet: no file
+    assert not (tmp_path / "heartbeat").exists()
+
+    far = {"serial": "FAR1", "lat": -33.9, "lon": 151.2, "alt": 12000.0,
+           "datetime": "2026-11-29T08:00:00Z"}
+    assert not app.admit_raw(far)             # dropped by the ROI prefilter...
+    assert app.last_frame_at is None          # ...never became a frame...
+    assert app.healthy()                      # ...but the stream is alive
+    app.write_heartbeat()
+    assert heartbeat_age(cfg) < 5
+
+    # the newer of the two stamps wins
+    app.last_frame_at = datetime.now(timezone.utc) - timedelta(hours=3)
+    assert app.healthy()
+    app._last_message_at -= 10_000
+    assert not app.healthy()
 
 
 def test_roi_change_kicks_downloaders(store):

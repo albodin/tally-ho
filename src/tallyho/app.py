@@ -101,6 +101,9 @@ class App:
         self._predict = PredictWorker(
             lambda snap, now=None: self.predictor.predict_for_flight(snap, now=now))
         self.last_frame_at: datetime | None = None
+        # wall-clock epoch of the last raw MQTT message, stamped BEFORE the ROI
+        # prefilter (admit_raw); float, not datetime - it's set ~1k times/s
+        self._last_message_at: float | None = None
         self._subscribers = []
         self._capture_box = None
         # sonde-time of the last saved prediction per descending flight - the
@@ -568,18 +571,36 @@ class App:
         return n
 
     # ---- health -----------------------------------------------
+    def admit_raw(self, msg: object) -> bool:
+        """MQTT-thread gate. Records stream liveness for the healthcheck, then
+        applies the ROI prefilter (raw_in_scope). Liveness is recorded first
+        because the prefilter drops most messages, and while nothing is aloft
+        in the ROI no frames are processed at all."""
+        self._last_message_at = time.time()
+        return raw_in_scope(msg, self._capture_box, self._tracked_serials)
+
+    def last_activity_at(self) -> datetime | None:
+        """Newest sign the pipeline is alive: a processed frame or any raw
+        message off the stream."""
+        stamps = [self.last_frame_at]
+        if self._last_message_at is not None:
+            stamps.append(datetime.fromtimestamp(self._last_message_at, timezone.utc))
+        return max((s for s in stamps if s is not None), default=None)
+
     def healthy(self, now: datetime | None = None) -> bool:
         now = now or datetime.now(timezone.utc)
-        if self.last_frame_at is None:
+        last = self.last_activity_at()
+        if last is None:
             return False
-        return (now - self.last_frame_at).total_seconds() < self.cfg.health_stale_seconds
+        return (now - last).total_seconds() < self.cfg.health_stale_seconds
 
     def write_heartbeat(self) -> None:
-        if self.last_frame_at is None:
+        last = self.last_activity_at()
+        if last is None:
             return
         path = Path(self.cfg.health_file)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.last_frame_at.isoformat())
+        path.write_text(last.isoformat())
 
     # ---- in-app GFS downloader --------------------------
     def start_gfs_downloader(self) -> bool:
@@ -765,7 +786,7 @@ class App:
             # only ever sees frames that can matter. The box/serials
             # attributes are reassigned whole on the consumer thread; reading
             # them here is an atomic reference read.
-            if raw_in_scope(msg, self._capture_box, self._tracked_serials):
+            if self.admit_raw(msg):
                 raw_q.put(msg)
 
         stream = SondeHubStream(enqueue, self.cfg.ingest)
