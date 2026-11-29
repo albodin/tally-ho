@@ -176,6 +176,7 @@ def test_wizard_logs_a_generated_code(tmp_path, caplog):
 def test_wizard_has_security_headers(wizard):
     r = wizard.get("/")
     assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+    assert wizard.get("/static/js/setup.js").headers["cache-control"] == "no-cache"
     r = wizard.post("/api/setup", json=_payload(), headers={"Origin": "http://evil.example"})
     assert r.status_code == 403
 

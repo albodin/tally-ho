@@ -331,6 +331,11 @@ _SECURITY_HEADERS = [
 # FastAPI's Swagger UI pulls its JS/CSS from a CDN and runs inline script;
 # it's behind the login, so it simply goes without the CSP.
 _CSP_EXEMPT_PREFIX = "/api/docs"
+# Static assets must revalidate (a cheap 304 off their ETag). Without a
+# Cache-Control a browser may reuse a pre-upgrade module for days on its own
+# heuristics, and one stale util.js breaks every page importing a newer
+# export from it - the sign-in form included.
+_STATIC_PREFIX = "/static/"
 
 
 class SecurityHeaders:
@@ -348,6 +353,8 @@ class SecurityHeaders:
         if not scope["path"].startswith(_CSP_EXEMPT_PREFIX):
             extra.append((b"content-security-policy",
                           CONTENT_SECURITY_POLICY.encode()))
+        if scope["path"].startswith(_STATIC_PREFIX):
+            extra.append((b"cache-control", b"no-cache"))
 
         async def send_with_headers(message):
             if message["type"] == "http.response.start":

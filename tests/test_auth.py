@@ -266,6 +266,16 @@ def test_security_headers_on_every_response(client):
         assert r.headers["x-frame-options"] == "DENY"
 
 
+def test_static_assets_always_revalidate(client):
+    """A browser must never reuse a pre-upgrade util.js on its own heuristics:
+    the new login.js imports exports the old one lacks, and the sign-in form
+    silently stopped working."""
+    r = client.get("/static/js/util.js")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-cache"
+    again = client.get("/static/js/util.js", headers={"If-None-Match": r.headers["etag"]})
+    assert again.status_code == 304        # revalidating stays cheap
+
+
 def test_secure_cookie_flag_follows_config(store):
     cfg = Config()
     cfg.web.secure_cookies = True
