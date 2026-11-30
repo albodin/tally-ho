@@ -697,10 +697,26 @@ def test_accuracy_endpoint(client):
             source=PredictionSource.MEASURED, uncertainty_radius_km=5.0,
             alt_at_pred=alt))
 
+    # ...and an estimate from before the burst, on the way up through 3 km:
+    # tens of km off, and none of the descent numbers' business
+    store.save_prediction(Prediction(
+        serial="ACC1", launch_day=date(2026, 6, 7),
+        predicted_at=datetime(2026, 6, 7, 0, 2, tzinfo=timezone.utc),
+        land_lat=45.9, land_lon=8.0,
+        land_eta=datetime(2026, 6, 7, 0, 40, tzinfo=timezone.utc),
+        source=PredictionSource.MEASURED, uncertainty_radius_km=5.0,
+        alt_at_pred=3000.0, kind="preburst"))
+
     body = client.get("/api/accuracy").json()
     assert body["summary"]["n_flights"] == 1
     assert body["summary"]["n_predictions"] == 2
     assert body["summary"]["mean_final_error_km"] is not None
+    pre = body["summary"]["preburst"]
+    assert pre["n_predictions"] == 1
+    assert pre["bucket_counts"]["2-5km"] == 1
+    assert pre["bucket_median_error_km"]["2-5km"] > 30.0
+    assert body["summary"]["bucket_counts"]["2-5km"] == 0
+    assert body["summary"]["bucket_median_error_km"]["0-2km"] is not None
     # error is bucketed by altitude-at-prediction (the convergence view the UI shows):
     # one prediction at 9000 m → 5-10km bucket, one at 500 m → 0-2km bucket
     assert body["summary"]["bucket_counts"]["5-10km"] == 1

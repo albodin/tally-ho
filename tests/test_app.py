@@ -414,6 +414,18 @@ def test_timeout_landing_refined_by_late_ground_pings(store):
     lnd3 = store.get_landing("REFINE1", day)
     assert lnd3["land_lat"] == pytest.approx(lat + dlat)
 
+    # still a provisional mid-air "timeout" fix as far as scoring knows...
+    assert lnd3["detected_by"] == "timeout"
+    # ...until a ping arrives long after it must have landed: that fix is on
+    # the ground, and the row becomes real landing truth without having moved
+    app.process_frame(ping(lnd2["land_alt"], 20 * 60, dlat=dlat))
+    lnd4 = store.get_landing("REFINE1", day)
+    assert lnd4["detected_by"] == "ground"
+    assert lnd4["land_lat"] == lnd3["land_lat"] and lnd4["landed_at"] == lnd["landed_at"]
+    # and it stays "ground" through later wander-sized pings
+    app.process_frame(ping(lnd2["land_alt"] - 1.0, 21 * 60, dlat=dlat))
+    assert store.get_landing("REFINE1", day) == lnd4
+
     # still the same LANDED flight (no ghost, no resume), and no extra alert
     assert app.tracker.get("REFINE1").state == FlightState.LANDED
     assert sum(m.kind == "LANDED" for m in sink.sent) == 1

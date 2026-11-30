@@ -78,27 +78,40 @@ async function loadAccuracy() {
   accRows = d.flights;
   const s = d.summary;
   $("acc-stats").innerHTML = s ? `
-    <div class="stat"><b>${fnum(s.mean_final_error_km, 2)} km</b><span>mean final error</span></div>
+    <div class="stat"><b>${s.mean_final_error_km == null ? "-" : fnum(s.mean_final_error_km, 2) + " km"}</b>
+      <span>mean final error · ${s.n_final ?? 0} followed to the ground</span></div>
     <div class="stat"><b>${s.calibration_rate == null ? "-" : Math.round(s.calibration_rate * 100) + "%"}</b>
       <span>landed inside the ± ring</span></div>
     <div class="stat"><b>${s.n_flights}</b><span>flights scored</span></div>` : "";
-  // error by altitude-at-prediction (high → low): predictions are noisy up
-  // high and converge as the sonde descends
+  // Typical (median) error by altitude-at-prediction, descent predictions and
+  // pre-burst estimates apart: a still-climbing sonde's burst height and chute
+  // are guesses, and its error runs several times a falling one's - one mixed
+  // list read as "everything is 10 km off".
+  const bars = (title, buckets, counts, order) => {
+    const present = order.filter((k) => (counts[k] || 0) > 0 && buckets[k] != null);
+    if (!present.length) return "";
+    const max = Math.max(...present.map((k) => buckets[k] || 0)) || 1;
+    return `<div class="muted">${title}</div>` + present.map((k) => `
+      <div class="bucket" title="${counts[k]} predictions"><span class="lab">${BUCKET_LABEL[k]}</span>
+        <span class="bar" style="width:${Math.max(2, 100 * (buckets[k] || 0) / max)}%"></span>
+        <span class="val">${fnum(buckets[k], 1)} km</span></div>`).join("");
+  };
   const bk = $("acc-buckets");
-  if (s && s.bucket_mean_error_km) {
-    const present = BUCKETS.filter((k) => (s.bucket_counts[k] || 0) > 0);
-    const max = Math.max(...present.map((k) => s.bucket_mean_error_km[k] || 0)) || 1;
-    bk.innerHTML = present.length ? `<div class="muted">Mean error by altitude when predicted</div>` + present.map((k) => `
-      <div class="bucket"><span class="lab">${BUCKET_LABEL[k]}</span>
-        <span class="bar" style="width:${Math.max(2, 100 * (s.bucket_mean_error_km[k] || 0) / max)}%"></span>
-        <span class="val">${fnum(s.bucket_mean_error_km[k], 1)} km</span></div>`).join("") : "";
+  if (s && s.bucket_counts) {
+    const pre = s.preburst || {};
+    bk.innerHTML =
+      bars("Typical error while descending, by altitude when predicted",
+           s.bucket_median_error_km || s.bucket_mean_error_km, s.bucket_counts, BUCKETS)
+      + bars("Typical error of estimates made before burst, by altitude on the way up",
+             pre.bucket_median_error_km || {}, pre.bucket_counts || {}, [...BUCKETS].reverse());
   } else bk.innerHTML = "";
   $("accuracy").innerHTML = d.total ? d.flights.map((r) => {
     const n = nearestLocation(r.truth_lat, r.truth_lon, data.subs);
     return `<tr>
       <td>${esc(r.serial)}<span class="sub">${esc(r.launch_day || "")}</span></td>
       <td>${n ? esc(whereText(n)) : ""}<span class="sub">${fnum(r.truth_lat, 4)}, ${fnum(r.truth_lon, 4)}</span></td>
-      <td class="num">${r.final_error_km == null ? "-" : fnum(r.final_error_km, 2) + " km"}</td>
+      <td class="num"${r.truth === "projected" ? ' title="Lost before touchdown: scored against its final prediction"' : ""}>${
+        r.final_error_km == null ? (r.truth === "projected" ? "lost in air" : "-") : fnum(r.final_error_km, 2) + " km"}</td>
       <td class="num">${r.n_predictions}</td>
       <td class="num">${r.launch_day ? `<button type="button" class="tiny ghost" data-detail="${esc(r.serial)}"
         data-day="${esc(r.launch_day)}" aria-label="Details for ${esc(r.serial)}">Details</button>` : ""}</td>

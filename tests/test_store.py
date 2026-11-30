@@ -990,3 +990,181 @@ def test_batch_nests_inside_coalesce(store):
         assert pings == []       # the inner batch defers to the outer coalesce
     assert pings == ["flights"]
     assert store.get_flight("C2", day) is not None
+
+
+def test_v6_migration_learns_exponents_and_labels_prediction_kinds(tmp_path):
+    """Upgrading a v5 database: flights gain the density exponent, backfilled
+    from their saved descent samples (so the chute prior starts learned), and
+    predictions gain their kind - whatever was predicted before the recorded
+    burst was a pre-burst estimate."""
+    import json
+
+    from windfall.atmosphere import isa_density
+
+    db = tmp_path / "v5.db"
+    s = Store(db)
+    burst_t = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc).timestamp()
+    samples, alt, t = [], 30000.0, burst_t
+    while alt > 500.0:
+        rho = isa_density(alt)
+        v = 11.0 * rho ** -0.33
+        samples.append([t, alt, v, rho])
+        alt -= v
+        t += 1.0
+    s._conn.executescript("""
+        DROP TABLE flights;
+        CREATE TABLE flights (
+            serial TEXT NOT NULL, launch_day TEXT NOT NULL, type TEXT,
+            state TEXT NOT NULL, first_seen TEXT, last_seen TEXT,
+            launch_lat REAL, launch_lon REAL, burst_alt REAL, burst_t REAL,
+            descent_b REAL, max_alt REAL, last_lat REAL, last_lon REAL,
+            last_alt REAL, PRIMARY KEY (serial, launch_day));
+        DROP TABLE predictions;
+        CREATE TABLE predictions (
+            serial TEXT NOT NULL, launch_day TEXT NOT NULL,
+            predicted_at TEXT NOT NULL, land_lat REAL NOT NULL,
+            land_lon REAL NOT NULL, land_eta TEXT NOT NULL, source TEXT NOT NULL,
+            uncertainty_radius_km REAL NOT NULL, alt_at_pred REAL);
+    """)
+    s._conn.execute(
+        "INSERT INTO flights (serial, launch_day, type, state, burst_alt, burst_t,"
+        " descent_b) VALUES ('LANDED1', '2026-11-20', 'RS41', 'LANDED', 30000, ?, 11.0)",
+        (burst_t,))
+    s._conn.execute(
+        "INSERT INTO descent_samples VALUES ('LANDED1', '2026-11-20', ?)",
+        (json.dumps(samples),))
+    # heard only on the way down (no burst on record), and one still climbing
+    s._conn.execute("INSERT INTO flights (serial, launch_day, type, state) "
+                    "VALUES ('LATE1', '2026-11-20', 'RS41', 'LANDED')")
+    s._conn.execute("INSERT INTO flights (serial, launch_day, type, state) "
+                    "VALUES ('UP1', '2026-11-21', 'RS41', 'ASCENT')")
+    # an unreadable checkpoint must not fail the upgrade
+    s._conn.execute("INSERT INTO flights (serial, launch_day, type, state, descent_b) "
+                    "VALUES ('BAD1', '2026-11-20', 'RS41', 'LANDED', 6.0)")
+    s._conn.execute("INSERT INTO descent_samples VALUES ('BAD1', '2026-11-20', '[[1,2]]')")
+
+    def pred(serial, day, when):
+        s._conn.execute(
+            "INSERT INTO predictions VALUES (?, ?, ?, 45, 7, ?, 'measured', 3.0, 9000)",
+            (serial, day, when.isoformat(), when.isoformat()))
+
+    burst_dt = datetime.fromtimestamp(burst_t, timezone.utc)
+    pred("LANDED1", "2026-11-20", burst_dt - timedelta(minutes=30))
+    pred("LANDED1", "2026-11-20", burst_dt - timedelta(seconds=5))
+    pred("LANDED1", "2026-11-20", burst_dt + timedelta(seconds=5))
+    pred("LANDED1", "2026-11-20", burst_dt + timedelta(minutes=20))
+    pred("LATE1", "2026-11-20", burst_dt)
+    pred("UP1", "2026-11-21", burst_dt)
+    # LANDED1's saved track: a 5 m/s climb to burst, then the fall
+    for i in range(0, 5901, 20):
+        s._conn.execute("INSERT INTO flight_track VALUES ('LANDED1', '2026-11-20', ?, 45, 7, ?)",
+                        (burst_t - 5900 + i, 500.0 + 5.0 * i))
+    for i in range(20, 400, 20):
+        s._conn.execute("INSERT INTO flight_track VALUES ('LANDED1', '2026-11-20', ?, 45, 7, ?)",
+                        (burst_t + i, 30000.0 - 40.0 * i))
+    s._conn.execute("PRAGMA user_version = 5")
+    s._conn.commit()
+    s.close()
+
+    s = Store(db)
+    try:
+        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == \
+            tallyho.store._SCHEMA_VERSION
+        assert s.get_flight("LANDED1", date(2026, 11, 20))["descent_alpha"] == \
+            pytest.approx(0.33, abs=0.01)
+        assert s.get_flight("BAD1", date(2026, 11, 20))["descent_alpha"] is None
+        assert s.type_descent_alphas("RS41") == [pytest.approx(0.33, abs=0.01)]
+        # the climb is rebuilt from the saved track: one mark per km, 5 m/s
+        from windfall.climb import band_rates
+        marks = json.loads(s.get_flight("LANDED1", date(2026, 11, 20))["climb_marks"])
+        assert len(marks) == 31 and marks[0][0] == 500.0 and marks[-1][0] == 30000.0
+        assert all(r == pytest.approx(5.0) for r in band_rates(marks).values())
+        assert s.get_flight("LATE1", date(2026, 11, 20))["climb_marks"] is None
+        assert len(s.climb_history("RS41")) == 1
+        # the variant column arrives empty (it was never stored) and writable
+        assert s.get_flight("LANDED1", date(2026, 11, 20))["subtype"] is None
+        s.upsert_flight({"serial": "NEW1", "launch_day": "2026-11-30", "type": "RS41",
+                         "subtype": "RS41-NG", "state": "LANDED", "descent_b": 4.0})
+        assert s.get_flight("NEW1", date(2026, 11, 30))["subtype"] == "RS41-NG"
+        kinds = [p["kind"] for p in s.predictions_for("LANDED1", date(2026, 11, 20))]
+        assert kinds == ["preburst", "preburst", "descent", "descent"]
+        assert [p["kind"] for p in s.predictions_for("LATE1", date(2026, 11, 20))] == ["descent"]
+        assert [p["kind"] for p in s.predictions_for("UP1", date(2026, 11, 21))] == ["preburst"]
+    finally:
+        s.close()
+
+
+def test_prediction_kind_and_flight_exponent_round_trip():
+    from windfall.models import Prediction, PredictionSource
+
+    s = Store(":memory:")
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    for kind in ("preburst", "descent"):
+        s.save_prediction(Prediction(
+            serial="S1", launch_day=date(2026, 11, 29), predicted_at=now,
+            land_lat=45.0, land_lon=7.0, land_eta=now, kind=kind,
+            source=PredictionSource.MEASURED, uncertainty_radius_km=2.0))
+        now += timedelta(seconds=10)
+    assert [p["kind"] for p in s.predictions_for("S1", date(2026, 11, 29))] == \
+        ["preburst", "descent"]
+    s.upsert_flight({"serial": "S1", "launch_day": "2026-11-29", "type": "RS41-SG",
+                     "state": "LANDED", "descent_b": 11.0, "descent_alpha": 0.33})
+    assert s.get_flight("S1", date(2026, 11, 29))["descent_alpha"] == 0.33
+    assert s.type_descent_alphas("RS41") == [0.33]
+
+
+def _chute_row(serial, day, b, alpha=None, subtype=None, lat=None, lon=None,
+               burst=None, sonde_type="RS41"):
+    return {"serial": serial, "launch_day": day, "type": sonde_type, "subtype": subtype,
+            "state": "LANDED", "launch_lat": lat, "launch_lon": lon, "burst_alt": burst,
+            "descent_b": b, "descent_alpha": alpha, "last_seen": day + "T12:00:00+00:00"}
+
+
+def test_chute_history_narrows_by_site_and_variant():
+    """The learned chute's raw material: (b, alpha) pairs newest first, for a
+    whole type, one variant of it, or the flights launched from one site."""
+    s = Store(":memory:")
+    s.upsert_flight(_chute_row("A1", "2026-11-01", 13.0, 0.34, "RS41-SG", 45.0, 7.0, 33500))
+    s.upsert_flight(_chute_row("A2", "2026-11-02", 12.0, None, "RS41-SG", 45.01, 7.02, 34000))
+    s.upsert_flight(_chute_row("B1", "2026-11-03", 3.0, 0.50, "RS41-NG", 48.0, 11.0, 33000))
+    s.upsert_flight(_chute_row("C1", "2026-11-04", 12.5, 0.36, "RS41-SG"))     # heard mid-air
+    s.upsert_flight(_chute_row("OLD", "2026-10-01", 11.0, 0.35, None, 45.0, 7.0))  # pre-upgrade row
+    s.upsert_flight(_chute_row("D1", "2026-11-05", 6.0, 0.40, "DFM17", 50.0, 20.0, 21000,
+                               sonde_type="DFM"))
+    s.upsert_flight(_chute_row("NOB", "2026-11-06", None, None, "RS41-SG", 45.0, 7.0))
+
+    assert s.chute_history("RS41") == [(12.5, 0.36), (3.0, 0.50), (12.0, None),
+                                       (13.0, 0.34), (11.0, 0.35)]
+    assert s.chute_history("RS41", subtype="RS41-NG") == [(3.0, 0.50)]
+    assert s.chute_history("RS41", subtype="RS41-SG") == [(12.5, 0.36), (12.0, None), (13.0, 0.34)]
+    # the site's flights, variant on record or not
+    assert s.chute_history("RS41", lat=45.0, lon=7.0) == [(12.0, None), (13.0, 0.34), (11.0, 0.35)]
+    assert s.chute_history("RS41", lat=45.0, lon=7.0, limit=1) == [(12.0, None)]
+    assert s.chute_history("RS41", lat=10.0, lon=10.0) == []
+    assert s.chute_history("DFM") == [(6.0, 0.40)]
+    # LIKE metacharacters in a type from telemetry match literally
+    assert s.chute_history("%") == []
+
+    assert s.type_burst_alts("RS41") == [33000, 34000, 33500]
+    assert s.type_burst_alts("RS41", subtype="RS41-NG") == [33000]
+    assert s.type_burst_alts("DFM") == [21000]
+
+
+def test_climb_history_narrows_by_site_and_variant():
+    import json
+
+    s = Store(":memory:")
+    marks = [[500.0 + 1000.0 * k, 200.0 * k] for k in range(6)]
+    for i, (serial, sub, lat, lon) in enumerate([
+            ("A1", "RS41-SG", 45.0, 7.0), ("A2", "RS41-SG", 45.0, 7.0),
+            ("B1", "RS41-NG", 48.0, 11.0), ("C1", "RS41-SG", None, None)]):
+        row = _chute_row(serial, f"2026-11-{i + 1:02d}", 10.0, subtype=sub, lat=lat, lon=lon)
+        s.upsert_flight({**row, "climb_marks": json.dumps(marks)})
+    s.upsert_flight(_chute_row("NONE", "2026-11-09", 10.0, subtype="RS41-SG", lat=45.0, lon=7.0))
+    s.upsert_flight({**_chute_row("JUNK", "2026-11-10", 10.0), "climb_marks": "{broken"})
+    assert len(s.climb_history("RS41")) == 4 and s.climb_history("RS41")[0] == marks
+    assert len(s.climb_history("RS41", subtype="RS41-SG")) == 3
+    assert len(s.climb_history("RS41", lat=45.0, lon=7.0)) == 2
+    assert len(s.climb_history("RS41", limit=2)) == 1      # the newest row is the unreadable one
+    assert s.climb_history("DFM") == []
+    assert json.loads(s.get_flight("A1", date(2026, 11, 1))["climb_marks"]) == marks

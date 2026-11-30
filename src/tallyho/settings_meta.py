@@ -70,6 +70,8 @@ _SPECIAL_KINDS: dict[tuple[str | None, str], str] = {
 _CHOICES: dict[tuple[str | None, str], tuple[str, ...]] = {
     (None, "log_level"): ("DEBUG", "INFO", "WARNING", "ERROR"),
     ("profile", "correction_mode"): ("blend", "bias"),
+    ("ensemble", "point_estimate"): ("track", "mean"),
+    ("descent", "chute_scope"): ("site", "subtype", "type"),
     ("dem", "source"): ("auto", "glo30", "tiles"),
     ("predict", "pool"): ("threads", "processes"),
     ("outlook", "pool"): ("threads", "processes"),   # pool built per refresh
@@ -90,6 +92,12 @@ _RANGES: dict[tuple[str | None, str], tuple[float | None, float | None]] = {
     ("outlook", "workers"): (0, 16),               # clamp in OutlookWorker._predict_all; 0 = auto
     ("outlook", "max_launches"): (0, None),        # 0 = no cap
     ("gfs", "download_workers"): (1, 16),          # clamp in download_gfs_cycle
+    ("profile", "bias_weight"): (0, 1),            # clamp in bias_corrected_wind_fn
+    ("profile", "bias_floor_weight"): (0, 1),
+    ("descent", "density_exponent"): (0, 0.7),     # descent.ALPHA_MIN..ALPHA_MAX
+    ("predict", "climb_ratio_power"): (0, 1),
+    ("ensemble", "wind_corrected_scale"): (0, 1),  # clamp in ensemble.corrected_scale
+    ("predict", "climb_window_m"): (0, None),
     ("predict", "workers"): (0, 16),               # clamp in PredictWorker.start; 0 = auto
     (None, "history_retention_days"): (0, None),   # 0 = keep forever
     ("ingest", "max_future_seconds"): (0, None),

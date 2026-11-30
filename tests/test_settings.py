@@ -273,7 +273,7 @@ def test_put_settings_writes_file_and_hot_applies(client):
     assert load_config(client.config_path).tracker.burst_drop_m == 350.0
     text = client.config_path.read_text()
     assert "burst_drop_m = 350.0" in text
-    assert "# download_cadence_hours = 6.0" in text
+    assert "# download_cadence_hours = 0.5" in text
 
 
 def test_put_settings_validation_errors_are_per_field(client):

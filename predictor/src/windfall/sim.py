@@ -1,7 +1,7 @@
 """Synthetic radiosonde flights with a known landing.
 
 The generator integrates the *same* physics the predictor assumes (ISA density,
-ballistic descent ``v_t = B·rho^-1/2``, advection by an altitude-dependent wind
+ballistic descent ``v_t = B·rho^-alpha``, advection by an altitude-dependent wind
 field), so replaying its frames through the production predictor should recover
 the true landing to within integrator discretisation - that is the core
 accuracy validation. Both test suites (windfall's and tally-ho's)
@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from .atmosphere import R_D, isa_density
+from .config import DescentConfig
 from .models import EARTH_RADIUS_M
 
 R = EARTH_RADIUS_M
@@ -54,7 +55,7 @@ def simulate_flight(
     launch_alt: float = 200.0,
     burst_alt: float = 30_000.0,
     ascent_rate: float = 5.0,       # m/s
-    ballistic_b: float = 5.5,       # v_t = B·rho^-1/2
+    ballistic_b: float = 5.5,       # v_t = B·rho^-alpha
     ground_alt: float = 200.0,      # flat ground for the no-DEM baseline
     frame_dt: float = 1.0,          # seconds between emitted frames
     sim_dt: float = 0.5,            # internal integration step
@@ -64,6 +65,7 @@ def simulate_flight(
     wind: "Callable[[float], tuple[float, float]] | None" = None,
     alt_noise_m: float = 0.0,
     noise_seed: int = 12345,
+    descent_alpha: float | None = None,
 ) -> SimResult:
     """Generate a full ascent+descent flight and its true landing point.
 
@@ -77,7 +79,15 @@ def simulate_flight(
     physics and the true landing stay clean, and pressure/temp stay clean like a
     real sonde's separate sensor). Real 1 Hz GPS altitude carries a few metres of
     noise, which makes the just-after-burst descent-rate fit noisy - the regime
-    where the climatology-B prior helps."""
+    where the climatology-B prior helps.
+
+    ``descent_alpha`` is the density exponent the sonde falls with (default: the
+    engine's own ``descent.density_exponent``, so the nominal synthetic sonde
+    is the one the nominal predictor expects). Pass another value for a flight
+    whose chute behaves unlike the prior - 0.5 is the constant-drag textbook
+    parachute, ~0.2 a balloon that only half burst."""
+    if descent_alpha is None:
+        descent_alpha = DescentConfig().density_exponent
     wind = wind if wind is not None else wind_at
     noise_rng = random.Random(noise_seed)
     frames: list[dict] = []
@@ -136,7 +146,7 @@ def simulate_flight(
     while alt > ground_alt:
         u, v = wind(alt)
         rho = isa_density(alt)
-        v_t = ballistic_b * rho ** -0.5
+        v_t = ballistic_b * rho ** -descent_alpha
         lat += (v / R) * sim_dt
         lon += (u / (R * math.cos(lat))) * sim_dt
         alt -= v_t * sim_dt

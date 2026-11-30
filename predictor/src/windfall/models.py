@@ -107,6 +107,9 @@ class DescentSample:
     rho: float         # density at this sample, kg/m^3
 
 
+PRED_DESCENT = "descent"
+PRED_PREBURST = "preburst"
+
 # A sampled trajectory point: (lat_deg, lon_deg, alt_m). Used for the predicted
 # path drawn on the map - the polyline from the sonde's current
 # position down to the predicted landing.
@@ -140,6 +143,11 @@ class Prediction:
     # Not persisted in the predictions row; the latest path is upserted into the
     # separate ``prediction_paths`` table by the store.
     path: list[TrackPoint] | None = None
+    # Which predictor made it: "descent" (burst observed, the sonde is falling)
+    # or "preburst" (still climbing - burst altitude and chute are assumed).
+    # The two are different problems with errors a factor of several apart, so
+    # accuracy is scored per kind.
+    kind: str = PRED_DESCENT
 
     def to_row(self) -> dict:
         return {
@@ -152,6 +160,7 @@ class Prediction:
             "source": self.source.value,
             "uncertainty_radius_km": self.uncertainty_radius_km,
             "alt_at_pred": self.alt_at_pred,
+            "kind": self.kind,
         }
 
 

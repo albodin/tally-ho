@@ -276,30 +276,74 @@ class WindResidualStats:
     corr_len_m: float       # vertical correlation length of the residual
 
 
+# Model wind at an absolute time: (lat_deg, lon_deg, alt_m, epoch_s) -> (u, v)
+ModelAtFn = Callable[[float, float, float, float], "tuple[float, float] | None"]
+
+
+def ascent_residuals(
+    profile: FlightProfile,
+    field: WindFieldFn,
+    t0_epoch: float | None = None,
+    model_at: ModelAtFn | None = None,
+    cache: dict | None = None,
+) -> dict[int, tuple[float, float]]:
+    """Measured-minus-model wind ``{bin index: (du, dv)}`` for every sampled bin
+    that carries a position, with the model sampled at the bin's own place
+    *and time*.
+
+    ``model_at`` samples the model at an absolute time. Without it ``field``
+    (anchored at ``t0_epoch``) is asked at the bin's negative sim-time, which
+    a forecast-pair field clamps to its earliest hour - up to an hour or two
+    of model tendency then leaks into the "error".
+
+    ``cache`` (``{index: (n, u, du, dv)}``, owned by the caller, one per flight)
+    makes repeat calls free: a bin is only re-sampled once it has gained
+    samples, so a prediction every few seconds costs a handful of model
+    lookups, not the whole column."""
+    out: dict[int, tuple[float, float]] = {}
+    for idx in profile._index():
+        b = profile._bins[idx]
+        if b.lat is None or b.lon is None:
+            continue
+        if cache is not None:
+            hit = cache.get(idx)
+            if hit is not None and hit[0] == b.n and hit[1] == b.u:
+                out[idx] = (hit[2], hit[3])
+                continue
+        if model_at is not None and b.t is not None:
+            m = model_at(b.lat, b.lon, b.alt, b.t)
+        else:
+            sim_t = (b.t - t0_epoch) if (t0_epoch is not None and b.t is not None) else 0.0
+            m = field(b.lat, b.lon, b.alt, sim_t)
+        if m is None:
+            continue
+        du, dv = b.u - m[0], b.v - m[1]
+        out[idx] = (du, dv)
+        if cache is not None:
+            cache[idx] = (b.n, b.u, du, dv)
+    return out
+
+
 def wind_residual_stats(
     profile: FlightProfile,
     field: WindFieldFn,
     t0_epoch: float | None = None,
     min_bins: int = 8,
     default_corr_len_m: float = 1500.0,
+    residuals: dict[int, tuple[float, float]] | None = None,
 ) -> WindResidualStats | None:
     """Measured-minus-model wind statistics over the sampled ascent column.
 
     Samples the model ``field`` at each measured bin's own (lat, lon, alt, t) and
     reduces the residual to a bias, a de-biased scatter, and a vertical
-    correlation length. Returns None when fewer than ``min_bins`` bins carry both
-    a measured vector and a model sample (then the caller keeps the global
-    ensemble constants)."""
-    items: list[tuple[float, float, float]] = []
-    for idx in sorted(profile._bins):
-        b = profile._bins[idx]
-        if b.lat is None or b.lon is None:
-            continue
-        sim_t = (b.t - t0_epoch) if (t0_epoch is not None and b.t is not None) else 0.0
-        m = field(b.lat, b.lon, b.alt, sim_t)
-        if m is None:
-            continue
-        items.append((b.alt, b.u - m[0], b.v - m[1]))
+    correlation length. ``residuals`` (from :func:`ascent_residuals`) skips the
+    sampling when the caller already holds them. Returns None when fewer than
+    ``min_bins`` bins carry both a measured vector and a model sample (then the
+    caller keeps the global ensemble constants)."""
+    if residuals is None:
+        residuals = ascent_residuals(profile, field, t0_epoch)
+    items: list[tuple[float, float, float]] = [
+        (profile._bins[idx].alt, d[0], d[1]) for idx, d in sorted(residuals.items())]
     n = len(items)
     if n < min_bins:
         return None
@@ -598,66 +642,193 @@ def build_ascent_profile(
     return profile
 
 
+def _model_batch_c(gfs_fn: WindFieldFn, profile: FlightProfile, lats, lons, alts,
+                   sim_t: float, shared: bool):
+    """The raw model field for a batch of members as one complex u + jv array,
+    through whichever batch protocol the field offers (scalar loop otherwise)."""
+    batch_c = getattr(gfs_fn, "batch_c", None)
+    if batch_c is not None:
+        return batch_c(lats, lons, alts, sim_t, shared=shared)
+    batch = getattr(gfs_fn, "batch", None)
+    if batch is not None:
+        gu, gv = (batch(lats, lons, alts, sim_t, shared=True) if shared
+                  else batch(lats, lons, alts, sim_t))
+        return gu + 1j * gv
+    gc = np.empty(alts.shape[0], dtype=np.complex128)
+    for i in range(alts.shape[0]):
+        g = gfs_fn(float(lats[i]), float(lons[i]), float(alts[i]), sim_t)
+        if g is None:
+            g = profile.wind(float(alts[i]))
+        gc[i] = complex(g[0], g[1])
+    return gc
+
+
+_MAX_TERRAIN_M = 8900.0      # nothing on Earth stands higher
+
+
 def bias_corrected_wind_fn(
     profile: FlightProfile,
     gfs_fn: WindFieldFn,
     cfg: ProfileConfig,
     t0_epoch: float | None = None,
     ground_fn: Callable[[float, float], float] | None = None,
+    residuals: dict[int, tuple[float, float]] | None = None,
 ) -> WindFieldFn:
-    """The bias formulation: ``wind = model + w·(measured - model
-    at the place/time the layer was sampled)``.
+    """The bias formulation: ``wind = model + w·(measured - model at the
+    place/time the layer was sampled)``.
 
     Unlike :func:`blended_wind_fn` (which *replaces* model wind with the
-    measured value as w→1), the bias mode keeps the model field's own spatial
-    and temporal structure and only shifts it by the measured-minus-model
-    offset Δ(z) observed where the sonde actually flew. Δ uses the nearest
-    sampled bin (bias varies far more slowly with altitude than wind itself)
-    and is memoised per bin for the lifetime of this callable - one prediction
-    cycle. The decay weight and the AGL floor are shared with the blend.
-    """
-    rng = profile.alt_range()
-    d0 = max(cfg.gfs_blend_distance_km, 1e-6)
-    a0 = max(cfg.gfs_blend_age_s, 1e-6)
-    deltas: dict[int, tuple[float, float] | None] = {}
+    measured value as w→1), this keeps the model field's own spatial and
+    temporal structure and only shifts it by the measured-minus-model offset
+    Δ(z) the sonde observed on the way up. That offset is a property of the
+    forecast, not of the launch site, so it stays worth applying far further
+    than the measured wind itself: on real descents the best weight on Δ was
+    still ~0.5 at 100-200 km and two hours' separation,
+    where the blend's weight has decayed to a few percent - and applying it
+    cut the wind part of the landing error by ~18% from above 10 km.
 
-    def _delta(b: WindBin) -> tuple[float, float] | None:
-        key = profile._idx(b.alt)
-        if key in deltas:
-            return deltas[key]
-        # model wind where/when this layer was measured; sim_t is relative to
-        # t0 (negative = in the past; the field clamps to its earliest cube)
-        sim_t = 0.0
-        if t0_epoch is not None and b.t is not None:
-            sim_t = b.t - t0_epoch
-        model = gfs_fn(b.lat if b.lat is not None else 0.0,
-                       b.lon if b.lon is not None else 0.0,
-                       b.alt, sim_t) if (b.lat is not None and b.lon is not None) else None
-        delta = None if model is None else (b.u - model[0], b.v - model[1])
-        deltas[key] = delta
-        return delta
+    ``w = bias_weight · exp(-(distance/bias_distance_km + age/bias_age_s))``,
+    tapering below ``gfs_blend_min_agl_m`` above ground to ``bias_floor_weight``
+    of itself at the surface: boundary-layer flow is terrain-local, but the
+    offset still carries some signal there (the blend cuts off outright).
+    Δ(z) interpolates between sampled bins; a hole wider than
+    ``interior_gap_fill_m`` and anything outside the measured range get the
+    model unshifted. ``residuals`` (:func:`ascent_residuals`) supplies Δ per
+    bin when the caller already holds it.
+
+    Carries the ``.batch`` / ``.batch_c`` protocol the vectorised ensemble
+    consumes, like the blend."""
+    rng = profile.alt_range()
+    d0 = max(cfg.bias_distance_km, 1e-6)
+    a0 = max(cfg.bias_age_s, 1e-6)
+    w0 = min(max(cfg.bias_weight, 0.0), 1.0)
+    min_agl = max(0.0, cfg.gfs_blend_min_agl_m)
+    floor_w = min(max(cfg.bias_floor_weight, 0.0), 1.0)
+    gap = cfg.interior_gap_fill_m
+    if residuals is None:
+        residuals = ascent_residuals(profile, gfs_fn, t0_epoch)
+    # altitude-sorted bins that carry a residual (and so a position)
+    idxs = [i for i in profile._index() if i in residuals]
+    bins = [profile._bins[i] for i in idxs]
+    balt = [b.alt for b in bins]
+    n_b = len(bins)
+
+    def _delta(alt: float):
+        """``(du, dv, nearest bin)`` at ``alt``, or None in a hole / off the
+        ends of what was sampled."""
+        pos = bisect.bisect_left(balt, alt)
+        lo = max(0, pos - 1)
+        hi = min(n_b - 1, pos)
+        near = lo if abs(balt[lo] - alt) <= abs(balt[hi] - alt) else hi
+        if abs(balt[near] - alt) > gap:
+            return None
+        if hi == lo or balt[hi] - balt[lo] > gap:
+            d = residuals[idxs[near]]
+            return d[0], d[1], bins[near]
+        f = min(1.0, max(0.0, (alt - balt[lo]) / (balt[hi] - balt[lo])))
+        a, b = residuals[idxs[lo]], residuals[idxs[hi]]
+        return a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]), bins[near]
 
     def wind(lat: float, lon: float, alt: float, sim_t: float):
         g = gfs_fn(lat, lon, alt, sim_t)
         if g is None:
             return profile.wind(alt)
-        if rng is None or not (rng[0] <= alt < rng[1]):
+        if n_b == 0 or rng is None or not (rng[0] <= alt < rng[1]):
             return g
-        if ground_fn is not None and cfg.gfs_blend_min_agl_m > 0.0 \
-                and (alt - ground_fn(lat, lon)) < cfg.gfs_blend_min_agl_m:
+        d = _delta(alt)
+        if d is None:
             return g
-        b = profile.bin_near(alt)
-        if b is None or abs(b.alt - alt) > cfg.interior_gap_fill_m:
-            return g
-        delta = _delta(b)
-        if delta is None:
-            return g
-        arg = 0.0
-        if b.lat is not None and b.lon is not None:
-            arg += haversine_km(lat, lon, b.lat, b.lon) / d0
+        du, dv, b = d
+        arg = haversine_km(lat, lon, b.lat, b.lon) / d0
         if t0_epoch is not None and b.t is not None:
             arg += max(0.0, (t0_epoch + sim_t) - b.t) / a0
-        w = math.exp(-arg)
-        return (g[0] + w * delta[0], g[1] + w * delta[1])
+        w = w0 * math.exp(-arg)
+        # the taper only exists within min_agl of the ground: above the
+        # highest terrain plus that, skip the elevation lookup altogether
+        if (ground_fn is not None and min_agl > 0.0 and floor_w < 1.0
+                and alt < _MAX_TERRAIN_M + min_agl):
+            agl = alt - ground_fn(lat, lon)
+            if agl < min_agl:
+                w *= floor_w + (1.0 - floor_w) * max(0.0, agl) / min_agl
+        return (g[0] + w * du, g[1] + w * dv)
 
+    # ---- batched twin for the vectorised ensemble --------------------------
+    # Everything that depends only on altitude - Δ, the hole/range mask, the
+    # sampled bin's place and time - is tabulated per 10 m row on first use, so
+    # a step is an index plus gathers. Quantising member altitude to the row
+    # centre moves a hole boundary by <= 5 m, noise against the 150 m bins.
+    _prep: dict = {}
+
+    def _prepare() -> dict:
+        if _prep:
+            return _prep
+        top = (rng[1] if rng is not None else 0.0) + 20.0
+        mg = np.arange(0.0, top, 10.0)
+        dc = np.zeros(mg.size, dtype=np.complex128)
+        ok = np.zeros(mg.size, dtype=bool)
+        near = np.zeros(mg.size, dtype=np.intp)
+        if n_b and rng is not None:
+            for i, z in enumerate(mg):
+                z = float(z)
+                if not (rng[0] <= z < rng[1]):
+                    continue
+                d = _delta(z)
+                if d is None:
+                    continue
+                dc[i] = complex(d[0], d[1])
+                ok[i] = True
+                near[i] = bisect.bisect_left(balt, d[2].alt)
+        blat = np.array([b.lat for b in bins], dtype=float)
+        blon = np.array([b.lon for b in bins], dtype=float)
+        bt = np.array([b.t if b.t is not None else np.inf for b in bins], dtype=float)
+        _prep.update(
+            mg=mg, dc=dc, ok=ok,
+            brad=np.radians(blat)[near] if n_b else np.zeros(mg.size),
+            blon=blon[near] if n_b else np.zeros(mg.size),
+            cosb=np.cos(np.radians(blat))[near] if n_b else np.ones(mg.size),
+            bt=bt[near] if n_b else np.full(mg.size, np.inf),
+        )
+        return _prep
+
+    def batch_c(lats, lons, alts, sim_t: float = 0.0, shared: bool = False,
+                grounds=None):
+        lats = np.asarray(lats, dtype=float)
+        lons = np.asarray(lons, dtype=float)
+        alts = np.asarray(alts, dtype=float)
+        gc = _model_batch_c(gfs_fn, profile, lats, lons, alts, sim_t, shared)
+        if n_b == 0 or rng is None:
+            return gc
+        c = _prepare()
+        gi = (alts * 0.1 + 0.5).astype(np.intp)
+        np.minimum(gi, c["mg"].size - 1, out=gi)
+        np.maximum(gi, 0, out=gi)
+        ok = c["ok"][gi] & (alts >= rng[0]) & (alts < rng[1])
+        if not ok.any():
+            return gc
+        # equirectangular distance: <1% off even at 100 km, invisible through
+        # exp(-d/250 km)
+        dphi = c["brad"][gi] - np.radians(lats)
+        dlam = np.radians((lons - c["blon"][gi] + 180.0) % 360.0 - 180.0)
+        arg = np.sqrt(dphi * dphi + (c["cosb"][gi] * dlam) ** 2) * (_R_KM / d0)
+        if t0_epoch is not None:
+            arg += np.maximum(0.0, (t0_epoch + sim_t) - c["bt"][gi]) * (1.0 / a0)
+        w = w0 * np.exp(-arg)
+        if min_agl > 0.0 and floor_w < 1.0 and (grounds is not None or ground_fn is not None):
+            if grounds is not None:
+                agl = alts - grounds
+            else:
+                # only members within min_agl of any Earth terrain can be tapered
+                agl = np.full(alts.shape[0], np.inf)
+                for i in np.nonzero(ok & (alts < 9_000.0 + min_agl))[0]:
+                    agl[i] = alts[i] - ground_fn(float(lats[i]), float(lons[i]))
+            w = w * (floor_w + (1.0 - floor_w) * np.clip(agl / min_agl, 0.0, 1.0))
+        return np.where(ok, gc + w * c["dc"][gi], gc)
+
+    def batch(lats, lons, alts, sim_t: float = 0.0, shared: bool = False,
+              grounds=None):
+        out = batch_c(lats, lons, alts, sim_t, shared=shared, grounds=grounds)
+        return out.real, out.imag
+
+    wind.batch = batch
+    wind.batch_c = batch_c
     return wind

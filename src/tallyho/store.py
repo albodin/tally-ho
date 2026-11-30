@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS flights (
     serial      TEXT NOT NULL,
     launch_day  TEXT NOT NULL,
     type        TEXT,
+    subtype     TEXT,
     state       TEXT NOT NULL,
     first_seen  TEXT,
     last_seen   TEXT,
@@ -69,6 +70,8 @@ CREATE TABLE IF NOT EXISTS flights (
     burst_alt   REAL,
     burst_t     REAL,
     descent_b   REAL,
+    descent_alpha REAL,
+    climb_marks TEXT,            -- JSON [[alt, t], ...]: one per km climbed
     max_alt     REAL,
     last_lat    REAL,
     last_lon    REAL,
@@ -102,7 +105,8 @@ CREATE TABLE IF NOT EXISTS predictions (
     land_eta              TEXT NOT NULL,
     source                TEXT NOT NULL,
     uncertainty_radius_km REAL NOT NULL,
-    alt_at_pred           REAL
+    alt_at_pred           REAL,
+    kind                  TEXT             -- 'descent' | 'preburst'
 );
 CREATE INDEX IF NOT EXISTS idx_pred_flight
     ON predictions (serial, launch_day, predicted_at);
@@ -238,7 +242,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 # (existing databases replay it). A migration is the SQL upgrading from the
 # previous version, or a callable taking the connection when it needs Python
 # (data backfills, table rebuilds).
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 
 
 def _migrate_v2_path_burst(conn: sqlite3.Connection) -> None:
@@ -337,11 +341,113 @@ CREATE TABLE IF NOT EXISTS outlook_digest (
 """)
 
 
+def _migrate_v6_descent_exponent(conn: sqlite3.Connection) -> None:
+    """v6: the per-flight density exponent (the chute prior's second half) and
+    the kind of each saved prediction. Column-tolerant like v2.
+
+    Both are backfilled so an upgraded install starts learned, not blank:
+
+    * ``flights.descent_alpha`` from each flight's checkpointed descent
+      samples, where history retention still holds them;
+    * ``predictions.kind`` from the flight's recorded burst time - whatever
+      was predicted before it was a pre-burst estimate. A flight with no burst
+      on record was either first heard already falling (all descent) or is
+      still climbing (all pre-burst)."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(flights)")}
+    if "descent_alpha" not in have:
+        conn.execute("ALTER TABLE flights ADD COLUMN descent_alpha REAL")
+        _backfill_descent_alpha(conn)
+    if "climb_marks" not in have:
+        conn.execute("ALTER TABLE flights ADD COLUMN climb_marks TEXT")
+        _backfill_climb_marks(conn)
+    if "subtype" not in have:
+        # No backfill: the variant was never stored. Flights seen from launch
+        # are already told apart by their site, the rest pool by type until
+        # new flights of each variant arrive.
+        conn.execute("ALTER TABLE flights ADD COLUMN subtype TEXT")
+    have = {r[1] for r in conn.execute("PRAGMA table_info(predictions)")}
+    if "kind" not in have:
+        conn.execute("ALTER TABLE predictions ADD COLUMN kind TEXT")
+        for serial, launch_day, burst_t, state in conn.execute(
+                "SELECT serial, launch_day, burst_t, state FROM flights").fetchall():
+            if burst_t is not None:
+                burst_iso = datetime.fromtimestamp(burst_t, timezone.utc).isoformat()
+                conn.execute(
+                    "UPDATE predictions SET kind='preburst' WHERE serial=? "
+                    "AND launch_day=? AND predicted_at < ?",
+                    (serial, launch_day, burst_iso))
+            elif state in ("ASCENT", "FLOAT"):
+                conn.execute(
+                    "UPDATE predictions SET kind='preburst' WHERE serial=? "
+                    "AND launch_day=?", (serial, launch_day))
+        conn.execute("UPDATE predictions SET kind='descent' WHERE kind IS NULL")
+
+
+def _backfill_descent_alpha(conn: sqlite3.Connection) -> None:
+    from windfall.config import DescentConfig
+    from windfall.descent import descent_exponent
+    from windfall.models import DescentSample
+
+    cfg = DescentConfig()
+    rows = conn.execute(
+        "SELECT d.serial, d.launch_day, d.samples_json, f.burst_t, f.burst_alt "
+        "FROM descent_samples d JOIN flights f "
+        "ON f.serial=d.serial AND f.launch_day=d.launch_day "
+        "WHERE f.descent_b IS NOT NULL").fetchall()
+    n = 0
+    for serial, launch_day, samples_json, burst_t, burst_alt in rows:
+        try:
+            samples = [DescentSample(t=s[0], alt=s[1], v_obs=s[2], rho=s[3])
+                       for s in json.loads(samples_json)]
+            alpha = descent_exponent(samples, cfg, burst_t=burst_t, burst_alt=burst_alt)
+        except (ValueError, TypeError, IndexError):
+            continue        # one unreadable checkpoint must not fail the upgrade
+        if alpha is not None:
+            conn.execute("UPDATE flights SET descent_alpha=? WHERE serial=? "
+                         "AND launch_day=?", (alpha, serial, launch_day))
+            n += 1
+    if rows:
+        log.info("learned the descent exponent of %d past flight(s) from their "
+                 "saved descent samples", n)
+
+
+def _backfill_climb_marks(conn: sqlite3.Connection) -> None:
+    """Rebuild each past flight's climb marks from its saved track (where
+    history retention still holds it), so the per-site climb profile starts
+    learned instead of waiting weeks for new flights."""
+    from windfall.climb import record_mark
+
+    n = 0
+    flights = conn.execute(
+        "SELECT serial, launch_day, burst_t FROM flights").fetchall()
+    for serial, launch_day, burst_t in flights:
+        marks: list = []
+        top = float("-inf")
+        for t, alt in conn.execute(
+                "SELECT t, alt FROM flight_track WHERE serial=? AND launch_day=? "
+                "AND alt IS NOT NULL ORDER BY t", (serial, launch_day)):
+            if burst_t is not None and t > burst_t:
+                break
+            if alt < top - 300.0:        # falling: the climb is over
+                break
+            if alt > top:
+                top = alt
+                record_mark(marks, alt, t)
+        if len(marks) >= 3:
+            conn.execute("UPDATE flights SET climb_marks=? WHERE serial=? "
+                         "AND launch_day=?", (json.dumps(marks), serial, launch_day))
+            n += 1
+    if n:
+        log.info("learned the climb profile of %d past flight(s) from their "
+                 "saved tracks", n)
+
+
 _MIGRATIONS: dict[int, str | Callable[[sqlite3.Connection], None]] = {
     2: _migrate_v2_path_burst,
     3: _MIGRATE_V3_OUTLOOK,
     4: _migrate_v4_security,
     5: _migrate_v5_alert_prefs,
+    6: _migrate_v6_descent_exponent,
 }
 
 # Per-flight time-series tables that history retention prunes (flights and
@@ -595,9 +701,9 @@ class Store:
     # ---- flights ----------------------------------------------------------
     def upsert_flight(self, row: dict) -> None:
         cols = (
-            "serial", "launch_day", "type", "state", "first_seen", "last_seen",
+            "serial", "launch_day", "type", "subtype", "state", "first_seen", "last_seen",
             "launch_lat", "launch_lon", "burst_alt", "burst_t", "descent_b",
-            "max_alt", "last_lat", "last_lon", "last_alt",
+            "descent_alpha", "climb_marks", "max_alt", "last_lat", "last_lon", "last_alt",
         )
         placeholders = ", ".join("?" for _ in cols)
         updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in ("serial", "launch_day"))
@@ -670,6 +776,23 @@ class Store:
             cur = self._conn.execute(sql, args)
             return [r["burst_alt"] for r in cur.fetchall()]
 
+    def type_burst_alts(self, family: str, *, subtype: str | None = None,
+                        limit: int = 60) -> list[float]:
+        """Observed burst altitudes of recent flights of a sonde family (or
+        one variant of it), wherever they launched - the burst prior for a
+        flight whose own site has no history."""
+        sql = ("SELECT burst_alt FROM flights WHERE burst_alt IS NOT NULL "
+               "AND type LIKE ? ESCAPE '\\'")
+        args: list = [_like_prefix(family)]
+        if subtype is not None:
+            sql += " AND subtype = ?"
+            args.append(subtype)
+        sql += " ORDER BY launch_day DESC, last_seen DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            cur = self._conn.execute(sql, args)
+            return [r["burst_alt"] for r in cur.fetchall()]
+
     def type_descent_bs(self, family: str, limit: int = 60) -> list[float]:
         """Fitted ballistic constants of recent flights of a sonde family."""
         with self._lock:
@@ -680,6 +803,70 @@ class Store:
                 (_like_prefix(family), int(limit)),
             )
             return [r["descent_b"] for r in cur.fetchall()]
+
+    def type_descent_alphas(self, family: str, limit: int = 60) -> list[float]:
+        """Density exponents recent descents of a sonde family followed."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT descent_alpha FROM flights WHERE descent_alpha IS NOT NULL "
+                "AND type LIKE ? ESCAPE '\\' "
+                "ORDER BY launch_day DESC, last_seen DESC LIMIT ?",
+                (_like_prefix(family), int(limit)),
+            )
+            return [r["descent_alpha"] for r in cur.fetchall()]
+
+    def chute_history(
+        self, family: str, *, subtype: str | None = None,
+        lat: float | None = None, lon: float | None = None,
+        box_deg: float = 0.5, limit: int = 60,
+    ) -> list[tuple[float, float | None]]:
+        """``(descent_b, descent_alpha)`` of recent finished flights of a sonde
+        family, newest first - narrowed to one variant (``subtype``) and/or to
+        flights launched within ``box_deg`` of (lat, lon). Pairs, not two
+        lists: how a chute's two numbers move together is part of the prior."""
+        sql = ("SELECT descent_b, descent_alpha FROM flights "
+               "WHERE descent_b IS NOT NULL AND type LIKE ? ESCAPE '\\'")
+        args: list = [_like_prefix(family)]
+        if subtype is not None:
+            sql += " AND subtype = ?"
+            args.append(subtype)
+        if lat is not None and lon is not None:
+            sql += " AND launch_lat BETWEEN ? AND ? AND launch_lon BETWEEN ? AND ?"
+            args += [lat - box_deg, lat + box_deg, lon - box_deg, lon + box_deg]
+        sql += " ORDER BY launch_day DESC, last_seen DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            cur = self._conn.execute(sql, args)
+            return [(r["descent_b"], r["descent_alpha"]) for r in cur.fetchall()]
+
+    def climb_history(
+        self, family: str, *, subtype: str | None = None,
+        lat: float | None = None, lon: float | None = None,
+        box_deg: float = 0.5, limit: int = 40,
+    ) -> list[list]:
+        """Climb marks (``[[alt, t], ...]`` per flight, see
+        :mod:`windfall.climb`) of recent flights of a sonde family, newest
+        first, narrowed like :meth:`chute_history`."""
+        sql = ("SELECT climb_marks FROM flights WHERE climb_marks IS NOT NULL "
+               "AND type LIKE ? ESCAPE '\\'")
+        args: list = [_like_prefix(family)]
+        if subtype is not None:
+            sql += " AND subtype = ?"
+            args.append(subtype)
+        if lat is not None and lon is not None:
+            sql += " AND launch_lat BETWEEN ? AND ? AND launch_lon BETWEEN ? AND ?"
+            args += [lat - box_deg, lat + box_deg, lon - box_deg, lon + box_deg]
+        sql += " ORDER BY launch_day DESC, last_seen DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = [r["climb_marks"] for r in self._conn.execute(sql, args).fetchall()]
+        out = []
+        for raw in rows:
+            try:
+                out.append(json.loads(raw))
+            except (TypeError, ValueError):
+                continue
+        return out
 
     def launch_sites(self, min_flights: int = 4) -> list[dict]:
         """Launch sites *learned from history*: clusters of observed launch
@@ -758,9 +945,9 @@ class Store:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO predictions (serial, launch_day, predicted_at, land_lat, "
-                "land_lon, land_eta, source, uncertainty_radius_km, alt_at_pred) "
+                "land_lon, land_eta, source, uncertainty_radius_km, alt_at_pred, kind) "
                 "VALUES (:serial, :launch_day, :predicted_at, :land_lat, :land_lon, "
-                ":land_eta, :source, :uncertainty_radius_km, :alt_at_pred)",
+                ":land_eta, :source, :uncertainty_radius_km, :alt_at_pred, :kind)",
                 r,
             )
             self._commit("flights")
