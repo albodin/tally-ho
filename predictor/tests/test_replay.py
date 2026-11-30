@@ -67,6 +67,54 @@ def test_conditional_calibration_and_reliability():
     assert "calibration by wind source" in rep and "reliability" in rep
 
 
+def test_preburst_estimates_are_scored_apart_from_descent_predictions():
+    """A live flight's saved predictions are half pre-burst estimates (the
+    sonde still climbing), typically several times looser. Mixed into the
+    altitude buckets they made every bucket read ~10 km; the headline numbers
+    and buckets are descent-only, with pre-burst reported on its own."""
+    import pytest
+    from windfall.replay import PredRecord, ReplayResult
+
+    res = ReplayResult(serial="K", truth_lat=45.0, truth_lon=7.0)
+
+    def add(alt, err, kind):
+        res.records.append(PredRecord(
+            alt_at_pred=alt, error_km=err, uncertainty_km=5.0, sim_seconds=600.0,
+            source="measured", inside_radius=err <= 5.0, kind=kind))
+
+    for alt in (1000.0, 6000.0, 15000.0):       # on the way up: 20-30 km off
+        add(alt, 20.0, "preburst")
+        add(alt, 30.0, "preburst")
+    add(15000.0, 4.0, "descent")                # falling: converging
+    add(6000.0, 1.0, "descent")
+    add(1000.0, 0.2, "descent")
+    add(900.0, 0.4, "descent")
+    # the flight's last saved row happens to be a late pre-burst estimate
+    add(20000.0, 25.0, "preburst")
+
+    m = aggregate([res])
+    assert m.n_predictions == 4 and m.n_preburst == 7
+    assert m.bucket_mean_error_km["0-2km"] == pytest.approx(0.3)
+    assert m.bucket_median_error_km["0-2km"] == pytest.approx(0.3)
+    assert m.bucket_mean_error_km["10-20km"] == pytest.approx(4.0)
+    assert m.bucket_counts["5-10km"] == 1
+    assert m.calibration_rate == 1.0            # all four descent errors inside
+    assert m.preburst_bucket_mean_error_km["0-2km"] == pytest.approx(25.0)
+    assert m.preburst_bucket_counts["20-99km"] == 1
+    assert m.preburst_calibration_rate == 0.0
+    # "final error" is the last DESCENT prediction, not the last row
+    assert res.final_error_km == pytest.approx(0.4)
+    assert m.mean_final_error_km == pytest.approx(0.4)
+    rep = m.report()
+    assert "pre-burst estimates: 7" in rep and "descent error by altitude" in rep
+    # a flight only ever predicted pre-burst has no final error
+    only_pre = ReplayResult(serial="P", truth_lat=45.0, truth_lon=7.0)
+    only_pre.records.append(PredRecord(
+        alt_at_pred=5000.0, error_km=9.0, uncertainty_km=5.0, sim_seconds=1.0,
+        source="gfs", inside_radius=False, kind="preburst"))
+    assert only_pre.final_error_km is None
+
+
 def test_replay_truth_override_scores_against_recovered_position():
     f = simulate_flight(serial="T1", burst_alt=24000)
     cfg = fast_ensemble_cfg()

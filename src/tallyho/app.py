@@ -40,6 +40,11 @@ log = logging.getLogger(__name__)
 # first pre-burst prediction carries the check much sooner.
 AIRBORNE_FALLBACK_DELAY = timedelta(minutes=10)
 
+# A sonde lost at most ~2 km up is on the ground well inside this; a ping
+# heard this long after its last airborne fix is a fix *on the ground*, and
+# turns a provisional "timeout" landing into real landing truth ("ground").
+GROUND_PING_SETTLED_SECONDS = 900.0
+
 # A pending silence-recovery fetch holds its flight out of the timeout sweep;
 # past this age the hold is abandoned (a wedged fetch worker must not keep
 # ghost flights mid-air forever - that is the very bug recovery exists to fix).
@@ -638,16 +643,25 @@ class App:
                                flight.last_lat, flight.last_lon) * 1000.0
         lower = (lnd["land_alt"] is not None and flight.last_alt is not None
                  and lnd["land_alt"] - flight.last_alt >= tcfg.landing_refine_alt_m)
-        if moved_m < tcfg.landing_refine_move_m and not lower:
-            return
         # keep the original landing time - the position is refined, but the
         # sonde came down when it came down, not when this ping arrived
         landed_at = (datetime.fromisoformat(lnd["landed_at"])
                      if lnd["landed_at"] else flight.last_seen)
+        # A ping this long after the last airborne fix can only come from the
+        # ground: from then on the row is real landing truth ("ground"), not a
+        # mid-air last-heard position ("timeout") - accuracy scoring treats
+        # the two differently (windfall.replay.accuracy_from_store).
+        settled = (flight.last_seen is not None and landed_at is not None
+                   and (flight.last_seen - landed_at).total_seconds()
+                   >= GROUND_PING_SETTLED_SECONDS)
+        label = "ground" if (settled or lnd["detected_by"] == "ground") else "timeout"
+        if (moved_m < tcfg.landing_refine_move_m and not lower
+                and label == lnd["detected_by"]):
+            return
         self.store.record_landing(
             serial=flight.serial, launch_day=flight.launch_day,
             land_lat=flight.last_lat, land_lon=flight.last_lon,
-            land_alt=flight.last_alt, landed_at=landed_at, detected_by="timeout",
+            land_alt=flight.last_alt, landed_at=landed_at, detected_by=label,
         )
 
     def _drain_burst(self, processor: TelemetryProcessor, raw_q,

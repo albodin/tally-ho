@@ -114,7 +114,13 @@
 # gfs_blend_age_s = 5400.0         # e-folding age of trust
 # gfs_blend_min_agl_m = 3000.0     # below this AGL use model winds outright (terrain-local BL)
 # interior_gap_fill_m = 600.0      # fill wider measured-profile holes from GFS
-# correction_mode = "blend"        # "blend" (replace) or "bias" (model + measured-minus-model)
+# correction_mode = "bias"         # "bias" (model + measured-minus-model offset) or "blend" (replace)
+# Bias mode trusts the ascent's measured-minus-model offset over a wide range:
+# weight = bias_weight * exp(-(distance/bias_distance_km + age/bias_age_s)).
+# bias_weight = 0.8
+# bias_distance_km = 250.0
+# bias_age_s = 14400.0
+# bias_floor_weight = 0.4          # fraction of that weight left at ground level (tapers below gfs_blend_min_agl_m)
 # descent_refresh_enabled = true   # descent telemetry keeps refreshing the wind column
 # descent_refresh_n_cap = 8        # stale bin contents count as at most this many samples
 
@@ -126,15 +132,30 @@
 # recency_halflife_s = 120.0        # weight recent descent samples more (half-life)
 # min_fit_points = 4                # fewer samples → single-point estimate instead of a fit
 # default_b = 5.5                  # pre-burst / no-data ballistic constant
+# Fall speed is modelled as v = b * rho^-exponent. Constant drag would be 0.5;
+# real sondes measure ~0.4 (0.33-0.50 by family), and at 0.5 a high-altitude
+# landing prediction runs 10-20 km long. Used until enough finished flights
+# of a family have been seen to learn its own value. 0.5 = the old model.
+# density_exponent = 0.4
+# How far one flight's exponent typically sits from that value (1-sigma):
+# sizes how readily a flight's own evidence moves it and the ETA spread of
+# the ensemble. 0 pins the exponent.
+# density_exponent_sigma = 0.13
+# exponent_slope_sigma = 0.15       # trust in a flight's own exponent so far (1-sigma; 0 ignores it)
 # Descent character sometimes changes mid-fall (remnants detach, the chute
 # inflates lower down); a relative jump bigger than this resets the fit to
 # post-change samples only.
 # regime_change_rel = 0.25
 # regime_recent_points = 12         # window of recent samples for the regime-change test
-# prior_strength = 6.0             # pseudo-count weight of the climatology B prior
+# prior_strength = 0.0             # extra pseudo-count pull of the fitted B toward the learned prior (0 = off)
+# Whose past flights teach a flight's chute: "site" = flights launched from
+# the same site (then the same sonde variant, then the type, while the
+# narrower history is short), "subtype" = the variant, "type" = all pooled.
+# chute_scope = "site"
+# chute_correlation = true          # use how a family's fall speed and exponent move together
 
 [integrator]
-# dt_seconds = 1.0                 # Heun (midpoint-averaged) step
+# dt_seconds = 2.0                 # Heun (midpoint-averaged) step of the best-guess track
 # max_iterations = 200000           # runaway guard for one trajectory
 # max_sim_seconds = 21600.0         # longest flight time simulated (6 h)
 
@@ -142,7 +163,7 @@
 # enabled = true                   # landing = ensemble mean; radius = member spread
 # n_members = 100                  # descent members
 # n_members_preburst = 60          # pre-burst members (runs for every sonde aloft)
-# dt_seconds = 2.0                 # member step (perturbations dominate dt error)
+# dt_seconds = 4.0                 # member step (perturbations dominate dt error)
 # min_interval_seconds = 60.0      # refresh cadence per flight (sonde time); cached
 #                                  # offset rides the per-frame prediction in between
 # wind_sigma_measured_mps = 1.2    # wind error inside the measured column
@@ -153,6 +174,8 @@
 # wind_stats_min_bins = 8          # residual samples needed to trust the per-flight stats
 # wind_stats_extrap_k = 1.5        # extrapolated-column error vs measured residual
 # wind_stats_sigma_floor_mps = 0.5  # never claim a tighter wind error than this
+# wind_corrected_scale = 0.4       # share of that residual still unexplained once the bias
+#                                  # correction has put it back (sizes descent rings)
 # wind_stats_sigma_cap_mps = 15.0   # ... or worse than this
 # b_sigma_rel_fit = 0.05           # relative B spread floor for a real fit
 # b_sigma_rel_shortcut = 0.18      # ...for the single-point shortcut
@@ -160,13 +183,14 @@
 # burst_alt_sigma_m = 1500.0       # pre-burst spreads
 # ascent_rate_sigma_rel = 0.10      # pre-burst: relative ascent-rate spread
 # quantile = 0.68                  # radius = this quantile of the member spread
+# point_estimate = "track"         # published point: "track" (best-guess trajectory) or "mean" (member mean)
 # Fixed RNG seed for reproducible runs; omit for stable per-flight seeding.
 # seed = 12345
 # vectorized = true                # batch-across-members descent + pre-burst ensembles (faster; set false for the scalar reference)
 # gfs_shared_column = true         # sample the GFS column once per step at the member centroid (fast; false = exact per-bucket)
 
 [uncertainty]                      # heuristic fallback when the ensemble is off
-# base_km = 0.3                    # calibration knobs - tune via replay/backtest
+# base_km = 0.2                    # calibration knobs - tune via replay/backtest
 # per_hour_measured_km = 1.5        # km of error per hour flown in measured winds
 # per_hour_extrapolated_km = 6.0    # ... per hour in extrapolated / forecast winds
 # fit_residual_km_per_mps = 0.15    # descent-fit residual's contribution
@@ -180,6 +204,12 @@
 # descent_predict_seconds = 10.0   # re-predict a descending sonde at most this often
 #                                  # (burst itself always predicts immediately)
 # preburst_min_coverage = 0.7      # publish pre-burst only when the wind column ahead
+# Climb at the launch site's learned rate profile (balloons slow through the
+# upper troposphere and speed up in the stratosphere) instead of holding the
+# rate seen so far to burst. false = constant rate.
+# climb_profile = true
+# climb_ratio_power = 0.5          # how far this flight's own pace scales that profile (0..1)
+# climb_window_m = 5000.0          # stretch of climb the pace is measured over
 #                                  # is known (GFS reachable or measured coverage >= this)
 # use_measured_winds = true        # ablation switch: false = model (GFS) winds only
 # workers = 0                      # prediction workers (0 = auto: half the CPU cores,
@@ -272,7 +302,7 @@
 [gfs]
 # path = "gfs"                     # GRIB cache filled by the in-app downloader
 # enabled = false                  # fallback wind source; the setup wizard asks
-# download_cadence_hours = 6.0      # how often to look for a new forecast cycle
+# download_cadence_hours = 0.5      # how often to look for a new forecast cycle (a no-news check is one request)
 # download_in_process = true       # run the downloader as an in-app timer thread
 # download_workers = 4             # concurrent forecast-hour fetches per cycle (1..16)
 # Defaults download hourly forecast steps f000..f012 of UGRD/VGRD/HGT/TMP on
@@ -283,6 +313,10 @@
 # A cycle only becomes usable this long after its run time (GFS publishes
 # ~3.5-4 h late); keeps backtests honest, a no-op for live caches.
 # publication_latency_hours = 3.8
+# Hours of forecast a prediction flies through past its own time (the
+# bracketing pair of files plus the cycle's later hours). 0 = the pair
+# only: the wind freezes at most an hour ahead.
+# lookahead_hours = 3.0
 # Decoding a GRIB file costs the same whatever area comes out of it (cfgrib
 # scans every message header), so by default the whole grid is decoded once per
 # file and shared by every flight and launch site. Set false to decode only a
@@ -323,6 +357,7 @@
 # download_fxx = [0, 1, 2, 3]       # forecast hours fetched per cycle
 # download_levels = ':(?:UGRD|VGRD|HGT|TMP):\d+(?:\.\d+)? mb:'  # GRIB fields fetched (regex over the index)
 # publication_latency_hours = 1.0  # HRRR publishes ~50 min after the hour
+# lookahead_hours = 0.0            # as [gfs]; each hour is one more cube per flight area
 # HRRR is ~0.5 GB per hourly cycle (~12 GB/day unpruned), so unlike GFS its
 # live cache prunes by default; pinned/backtest downloads never prune. 0 = off.
 # keep_hours = 24.0

@@ -4,18 +4,22 @@ import pytest
 
 from windfall.atmosphere import isa_density
 from windfall.config import DescentConfig
-from windfall.descent import DescentModel, fit_descent, shortcut_descent
+from windfall.descent import (DescentModel, descent_exponent, fit_descent,
+                              shortcut_descent)
 from windfall.tracker import DescentSample
 
 
-def _samples(b_true=5.5, n=120, alt_top=30000.0, rate=5.0, dt=2.0):
-    """Synthetic descent samples consistent with v_t = b·rho^-1/2."""
+ALPHA = DescentConfig().density_exponent
+
+
+def _samples(b_true=5.5, n=120, alt_top=30000.0, rate=5.0, dt=2.0, alpha=ALPHA):
+    """Synthetic descent samples consistent with v_t = b·rho^-alpha."""
     out = []
     alt = alt_top
     t = 0.0
     while alt > 300 and len(out) < n:
         rho = isa_density(alt)
-        v = b_true * rho ** -0.5
+        v = b_true * rho ** -alpha
         out.append(DescentSample(t=t, alt=alt, v_obs=v, rho=rho))
         alt -= v * dt
         t += dt
@@ -71,7 +75,7 @@ def test_too_few_points_returns_none():
 
 def test_shortcut():
     rho = isa_density(5000)
-    v = 5.5 * rho ** -0.5
+    v = 5.5 * rho ** -ALPHA
     m = shortcut_descent(v, rho, DescentConfig())
     assert m.b == pytest.approx(5.5, abs=0.01)
     assert m.n_points == 1
@@ -128,7 +132,7 @@ def test_burst_anchors_prevent_double_transient_exclusion():
         alt = 15000.0 - 8.0 * i
         rho = isa_density(alt)
         s.append(DescentSample(t=600.0 + i, alt=alt,
-                               v_obs=5.5 * rho ** -0.5, rho=rho))
+                               v_obs=5.5 * rho ** -ALPHA, rho=rho))
     # without anchors the whole batch looks like a fresh transient -> no fit
     assert fit_descent(s, cfg) is None
     # with anchors the very same samples fit immediately
@@ -136,3 +140,73 @@ def test_burst_anchors_prevent_double_transient_exclusion():
     assert m is not None
     assert m.n_points == 10
     assert m.b == pytest.approx(5.5, rel=0.02)
+
+
+# ---- density exponent ------------------------------------------------------
+
+def test_v_t_follows_the_models_exponent():
+    """v = b·rho^-alpha: b is the fall speed at rho = 1 whatever the exponent,
+    and a shallower exponent falls slower aloft for the same b."""
+    steep = DescentModel(b=6.0, residual_mps=0.0, n_points=10, alpha=0.5)
+    shallow = DescentModel(b=6.0, residual_mps=0.0, n_points=10, alpha=0.3)
+    assert steep.v_t(1.0) == pytest.approx(6.0)
+    assert shallow.v_t(1.0) == pytest.approx(6.0)
+    assert shallow.v_t(0.02) == pytest.approx(6.0 * 0.02 ** -0.3)
+    assert shallow.v_t(0.02) < steep.v_t(0.02)
+
+
+def test_fit_recovers_b_at_the_exponent_the_sonde_follows():
+    """Fitted at the right exponent the constant is flat down the column; at
+    the wrong one it reads low aloft - the bias that put high-altitude
+    predictions long (a constant fitted at 25 km being ~40% short of the
+    low-altitude one)."""
+    s = _samples(b_true=10.0, n=80, alpha=0.33)          # 30 km down to ~22 km
+    right = fit_descent(s, DescentConfig(), alpha=0.33)
+    assert right.b == pytest.approx(10.0, rel=0.01)
+    assert right.alpha == 0.33
+    wrong = fit_descent(s, DescentConfig(), alpha=0.5)
+    assert wrong.b < 0.65 * 10.0
+
+
+def test_fit_defaults_to_the_configured_exponent():
+    cfg = DescentConfig(density_exponent=0.37)
+    m = fit_descent(_samples(alpha=0.37), cfg)
+    assert m.alpha == 0.37
+    assert m.b == pytest.approx(5.5, abs=0.1)
+    assert shortcut_descent(40.0, 0.02, cfg).alpha == 0.37
+
+
+def test_fit_reports_the_flights_own_slope_once_the_span_allows():
+    """The slope of ln v on ln rho is this flight's own exponent - reported
+    only when enough density range lies under it to mean anything."""
+    full = _samples(b_true=8.0, n=400, alpha=0.3)        # most of the column
+    m = fit_descent(full, DescentConfig(), alpha=0.45)   # fitted at another exponent
+    assert m.slope == pytest.approx(0.3, abs=0.01)       # the slope doesn't care
+    assert m.slope_span > 0.7
+    short = fit_descent(_samples(b_true=8.0, n=45, alpha=0.3), DescentConfig())
+    assert short is not None and short.slope is None
+
+
+def test_fit_anchors_where_its_samples_sit():
+    """b is a recency-weighted average, so the model is pinned at the weighted
+    (log-mean) density of the samples behind it - between the oldest and the
+    newest, nearer the newest."""
+    s = _samples(n=400)
+    m = fit_descent(s, DescentConfig())
+    kept = [x.rho for x in s if x.t >= 45.0]
+    assert kept[0] < m.rho_anchor < s[-1].rho
+    assert m.rho_anchor > (kept[0] * s[-1].rho) ** 0.5
+
+
+def test_descent_exponent_of_a_finished_flight():
+    """What a landed flight contributes to the per-family prior: its exponent,
+    clamped to the believable range, or nothing if too little was watched."""
+    cfg = DescentConfig()
+    assert descent_exponent(_samples(n=2000, alpha=0.33, dt=1.0), cfg) == pytest.approx(0.33, abs=0.01)
+    # half-burst balloon: constant fall speed whatever the density
+    flat = [DescentSample(t=float(i), alt=30000.0 - 10.0 * i, v_obs=10.0,
+                          rho=isa_density(30000.0 - 10.0 * i)) for i in range(2500)]
+    assert descent_exponent(flat, cfg) == pytest.approx(0.0, abs=0.01)
+    # only the top few km observed: not enough of the column to say
+    assert descent_exponent(_samples(n=80, alpha=0.33), cfg) is None
+    assert descent_exponent([], cfg) is None

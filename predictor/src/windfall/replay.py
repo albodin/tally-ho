@@ -29,7 +29,7 @@ from typing import Callable, Protocol
 
 from .config import Config
 from .geo import haversine_km
-from .models import Frame, FlightState, Prediction
+from .models import PRED_DESCENT, PRED_PREBURST, Frame, FlightState, Prediction
 from .predictor import GFSWindSource, GroundFn, Predictor
 from .telemetry import FrameError, parse_frame
 from .tracker import FlightTracker
@@ -55,6 +55,10 @@ class PredRecord:
     sim_seconds: float
     source: str
     inside_radius: bool
+    # "descent" or "preburst" (see models.Prediction.kind). Scored apart: a
+    # pre-burst estimate assumes the burst altitude and the chute, and runs
+    # several times the error of a descent prediction from the same altitude.
+    kind: str = PRED_DESCENT
 
 
 @dataclass(slots=True)
@@ -63,14 +67,25 @@ class ReplayResult:
     truth_lat: float
     truth_lon: float
     records: list[PredRecord] = field(default_factory=list)
-    truth_source: str = "last_frame"     # or "recovered" (chaser ground truth)
+    # "last_frame", "recovered" (chaser ground truth), or "projected": the
+    # sonde was lost before touchdown, so the best estimate of where it came
+    # down - the final prediction - stands in (see accuracy_from_store).
+    truth_source: str = "last_frame"
     # ISO launch day when scored from a live store (offline replays have none) -
     # lets API consumers link a result back to its (serial, launch_day) flight.
     launch_day: str | None = None
 
     @property
     def final_error_km(self) -> float | None:
-        return self.records[-1].error_km if self.records else None
+        """Error of the last *descent* prediction. None for a flight that was
+        only ever predicted pre-burst - and for one scored against a projected
+        landing, whose final prediction *is* the truth it would be scored on."""
+        if self.truth_source == "projected":
+            return None
+        for rec in reversed(self.records):
+            if rec.kind == PRED_DESCENT:
+                return rec.error_km
+        return None
 
     @property
     def n_predictions(self) -> int:
@@ -293,24 +308,55 @@ class Metrics:
     # scale in the right shape; a cliff or a plateau means the radius shape (not
     # just its size) is wrong.
     reliability: dict[str, float] = field(default_factory=dict)
+    # Flights behind mean_final_error_km: those followed to the ground (or
+    # recovered). A sonde lost in the air has no independent final truth.
+    n_final: int = 0
+    # Median error per altitude bucket - one flight with a half-burst balloon
+    # can own a bucket's mean.
+    bucket_median_error_km: dict[str, float] = field(default_factory=dict)
+    # Everything above scores DESCENT predictions only. Pre-burst estimates
+    # (the sonde still climbing; burst altitude and chute assumed) are a
+    # different, far looser problem, scored here by altitude-at-prediction on
+    # the way UP. Mixing the two made every bucket read as the pre-burst error.
+    n_preburst: int = 0
+    preburst_bucket_mean_error_km: dict[str, float] = field(default_factory=dict)
+    preburst_bucket_median_error_km: dict[str, float] = field(default_factory=dict)
+    preburst_bucket_counts: dict[str, int] = field(default_factory=dict)
+    preburst_calibration_rate: float = float("nan")
+    preburst_radius_scale_for_target: float = float("nan")
 
     def report(self) -> str:
         lines = [
-            f"flights={self.n_flights} predictions={self.n_predictions}",
-            f"mean final error = {self.mean_final_error_km:.2f} km",
+            f"flights={self.n_flights} descent predictions={self.n_predictions}",
+            f"mean final error = {self.mean_final_error_km:.2f} km "
+            f"({self.n_final} flights followed to the ground)",
             f"calibration (error<=radius) = {self.calibration_rate * 100:.0f}% "
             f"(target {TARGET_COVERAGE * 100:.0f}%)",
             f"radius scale for {TARGET_COVERAGE * 100:.0f}% coverage = "
             f"{self.radius_scale_for_target:.2f}",
-            "error by altitude-at-prediction:",
+            "descent error by altitude-at-prediction (mean / median):",
         ]
         for key in self.bucket_mean_error_km:
             cov, rsc = self.bucket_calibration.get(key, (float("nan"), float("nan")))
+            med = self.bucket_median_error_km.get(key, float("nan"))
             lines.append(
-                f"  {key:>12}: {self.bucket_mean_error_km[key]:6.2f} km "
+                f"  {key:>12}: {self.bucket_mean_error_km[key]:6.2f} / {med:5.2f} km "
                 f"(n={self.bucket_counts[key]:>5})  cover {cov * 100:3.0f}%  "
                 f"r-scale {rsc:.2f}"
             )
+        if self.n_preburst:
+            lines.append(
+                f"pre-burst estimates: {self.n_preburst}, calibration "
+                f"{self.preburst_calibration_rate * 100:.0f}%, radius scale "
+                f"{self.preburst_radius_scale_for_target:.2f}; error by altitude "
+                "on the way up (mean / median):")
+            for key in self.preburst_bucket_mean_error_km:
+                n = self.preburst_bucket_counts.get(key, 0)
+                if not n:
+                    continue
+                lines.append(
+                    f"  {key:>12}: {self.preburst_bucket_mean_error_km[key]:6.2f} / "
+                    f"{self.preburst_bucket_median_error_km[key]:5.2f} km (n={n:>5})")
         if self.source_calibration:
             lines.append("calibration by wind source:")
             for src, (cov, rsc, n) in self.source_calibration.items():
@@ -337,20 +383,47 @@ def _calib(ratios: list[float]) -> tuple[float, float]:
     return (cover, _coverage_scale(sorted(ratios), TARGET_COVERAGE))
 
 
+def _median(vals: list[float]) -> float:
+    if not vals:
+        return float("nan")
+    s = sorted(vals)
+    mid = len(s) // 2
+    return s[mid] if len(s) % 2 else 0.5 * (s[mid - 1] + s[mid])
+
+
+def _mean(vals: list[float]) -> float:
+    return sum(vals) / len(vals) if vals else float("nan")
+
+
 def aggregate(results: list[ReplayResult]) -> Metrics:
-    """Aggregate per-flight replays into accuracy/calibration metrics."""
+    """Aggregate per-flight replays into accuracy/calibration metrics.
+
+    The headline numbers, altitude buckets and calibration cover *descent*
+    predictions; pre-burst estimates get their own buckets (see
+    :class:`Metrics`)."""
     finals = [r.final_error_km for r in results if r.final_error_km is not None]
     bucket_err: dict[str, list[float]] = {_bucket_key(b): [] for b in ALT_BUCKETS}
     bucket_ratios: dict[str, list[float]] = {_bucket_key(b): [] for b in ALT_BUCKETS}
+    pre_err: dict[str, list[float]] = {_bucket_key(b): [] for b in ALT_BUCKETS}
+    pre_ratios: list[float] = []
+    pre_inside = 0
+    n_pre = 0
     source_ratios: dict[str, list[float]] = {}
     inside = 0
     total = 0
     ratios: list[float] = []
     for r in results:
         for rec in r.records:
+            bkey = _bucket_for(rec.alt_at_pred)
+            if rec.kind == PRED_PREBURST:
+                n_pre += 1
+                pre_inside += int(rec.inside_radius)
+                pre_err[bkey].append(rec.error_km)
+                if rec.uncertainty_km > 0:
+                    pre_ratios.append(rec.error_km / rec.uncertainty_km)
+                continue
             total += 1
             inside += int(rec.inside_radius)
-            bkey = _bucket_for(rec.alt_at_pred)
             bucket_err[bkey].append(rec.error_km)
             if rec.uncertainty_km > 0:
                 ratio = rec.error_km / rec.uncertainty_km
@@ -364,16 +437,22 @@ def aggregate(results: list[ReplayResult]) -> Metrics:
     return Metrics(
         n_flights=len(results),
         n_predictions=total,
-        mean_final_error_km=(sum(finals) / len(finals)) if finals else float("nan"),
-        bucket_mean_error_km={
-            k: (sum(v) / len(v) if v else float("nan")) for k, v in bucket_err.items()
-        },
+        mean_final_error_km=_mean(finals),
+        n_final=len(finals),
+        bucket_mean_error_km={k: _mean(v) for k, v in bucket_err.items()},
         bucket_counts={k: len(v) for k, v in bucket_err.items()},
         calibration_rate=(inside / total) if total else float("nan"),
         radius_scale_for_target=_coverage_scale(ratios, TARGET_COVERAGE),
         bucket_calibration={k: _calib(v) for k, v in bucket_ratios.items()},
         source_calibration={k: (*_calib(v), len(v)) for k, v in source_ratios.items()},
         reliability=reliability,
+        bucket_median_error_km={k: _median(v) for k, v in bucket_err.items()},
+        n_preburst=n_pre,
+        preburst_bucket_mean_error_km={k: _mean(v) for k, v in pre_err.items()},
+        preburst_bucket_median_error_km={k: _median(v) for k, v in pre_err.items()},
+        preburst_bucket_counts={k: len(v) for k, v in pre_err.items()},
+        preburst_calibration_rate=(pre_inside / n_pre) if n_pre else float("nan"),
+        preburst_radius_scale_for_target=_coverage_scale(pre_ratios, TARGET_COVERAGE),
     )
 
 
@@ -397,11 +476,27 @@ def _coverage_scale(ratios: list[float], target: float) -> float:
 _TRUTH_BEFORE_PREDICTION_SLACK_S = 900.0
 
 
+# A sonde lost before touchdown (a "timeout" landing) has no fix on the ground:
+# the recorded position is the last one heard, up to a couple of km up, and the
+# real landing sits further downwind. Scored against that fix, every earlier
+# prediction is charged the remaining drift as "error" (roughly doubling the
+# apparent low-altitude error). The
+# final prediction - made from that last fix - is a far closer stand-in for
+# where it actually came down. But it is only independent of predictions made
+# well above it, so descent predictions within this much altitude of the last
+# fix are left unscored for such flights.
+PROJECTED_TRUTH_MARGIN_M = 3000.0
+
+
 def accuracy_from_store(store: PredictionStore, limit: int = 200) -> list[ReplayResult]:
     """Build per-flight :class:`ReplayResult`s from *live* captured data: each
     recorded actual landing is the truth, scored against every prediction the
     daemon saved for that flight. Reuses the exact replay metrics, so
     'how correct were we?' on real flights reads the same as the offline harness.
+
+    A landing closed out by silence in mid-air is scored against the flight's
+    final prediction instead of the last-heard fix (``truth_source =
+    "projected"``; see :data:`PROJECTED_TRUTH_MARGIN_M`).
     """
     results: list[ReplayResult] = []
     for lnd in store.recent_landings(limit=limit):
@@ -421,17 +516,34 @@ def accuracy_from_store(store: PredictionStore, limit: int = 200) -> list[Replay
         truth_lat, truth_lon = lnd["land_lat"], lnd["land_lon"]
         res = ReplayResult(serial=lnd["serial"], truth_lat=truth_lat,
                            truth_lon=truth_lon, launch_day=lnd["launch_day"])
+        min_alt: float | None = None
+        if lnd.get("detected_by") == "timeout":
+            final = next((p for p in reversed(preds)
+                          if (p.get("kind") or PRED_DESCENT) == PRED_DESCENT), None)
+            if final is not None:
+                truth_lat, truth_lon = final["land_lat"], final["land_lon"]
+                res.truth_lat, res.truth_lon = truth_lat, truth_lon
+                res.truth_source = "projected"
+                base = lnd.get("land_alt")
+                if base is None:
+                    base = final["alt_at_pred"] or 0.0
+                min_alt = base + PROJECTED_TRUTH_MARGIN_M
         for p in preds:
+            kind = p.get("kind") or PRED_DESCENT
+            alt = p["alt_at_pred"] if p["alt_at_pred"] is not None else 0.0
+            if min_alt is not None and kind == PRED_DESCENT and alt < min_alt:
+                continue
             err = haversine_km(p["land_lat"], p["land_lon"], truth_lat, truth_lon)
             sim = (datetime.fromisoformat(p["land_eta"])
                    - datetime.fromisoformat(p["predicted_at"])).total_seconds()
             res.records.append(PredRecord(
-                alt_at_pred=p["alt_at_pred"] if p["alt_at_pred"] is not None else 0.0,
+                alt_at_pred=alt,
                 error_km=err,
                 uncertainty_km=p["uncertainty_radius_km"],
                 sim_seconds=sim,
                 source=p["source"],
                 inside_radius=err <= p["uncertainty_radius_km"],
+                kind=kind,
             ))
         results.append(res)
     return results
@@ -471,15 +583,16 @@ def _model_only(cfg: Config) -> None:
 
 
 def _blend(cfg: Config) -> None:
+    cfg.profile.correction_mode = "blend"
     cfg.profile.descent_refresh_enabled = False
 
 
 def _blend_refresh(cfg: Config) -> None:
-    pass                                   # production defaults
+    cfg.profile.correction_mode = "blend"
 
 
 def _bias_refresh(cfg: Config) -> None:
-    cfg.profile.correction_mode = "bias"
+    cfg.profile.correction_mode = "bias"   # production default
 
 
 def _gfs_only(cfg: Config) -> None:

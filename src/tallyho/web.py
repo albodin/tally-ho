@@ -160,10 +160,23 @@ def _metrics_json(m) -> dict:
         "n_flights": m.n_flights,
         "n_predictions": m.n_predictions,
         "mean_final_error_km": _clean(m.mean_final_error_km),
+        "n_final": m.n_final,       # flights followed to the ground (behind the mean)
         "calibration_rate": _clean(m.calibration_rate),
         "radius_scale_for_target": _clean(m.radius_scale_for_target),
         "bucket_mean_error_km": {k: _clean(v) for k, v in m.bucket_mean_error_km.items()},
+        "bucket_median_error_km": {k: _clean(v) for k, v in m.bucket_median_error_km.items()},
         "bucket_counts": m.bucket_counts,
+        # Everything above scores descent predictions; pre-burst estimates
+        # (sonde still climbing) are a looser problem with their own numbers.
+        "preburst": {
+            "n_predictions": m.n_preburst,
+            "calibration_rate": _clean(m.preburst_calibration_rate),
+            "bucket_mean_error_km": {
+                k: _clean(v) for k, v in m.preburst_bucket_mean_error_km.items()},
+            "bucket_median_error_km": {
+                k: _clean(v) for k, v in m.preburst_bucket_median_error_km.items()},
+            "bucket_counts": m.preburst_bucket_counts,
+        },
     }
 
 
@@ -851,7 +864,9 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
     def accuracy(limit: int = 10, offset: int = 0, window: int = 200):
         """Score saved predictions against actual recorded landings. ``summary``
         aggregates the whole scoring window (the most recent ``window`` scored
-        flights) so the headline stats stay stable as you page; ``flights`` is
+        flights) so the headline stats stay stable as you page - descent
+        predictions in the headline and altitude buckets, pre-burst estimates
+        apart under ``summary.preburst``; ``flights`` is
         one page of that window's per-flight final errors, newest first, with
         ``total`` the full count so the dashboard can page it."""
         from windfall.replay import accuracy_from_store, aggregate
@@ -862,6 +877,9 @@ def create_app(cfg: Config, store: Store, ntfy_sink=None, bus=None,
             "serial": r.serial, "launch_day": r.launch_day,
             "truth_lat": r.truth_lat, "truth_lon": r.truth_lon,
             "final_error_km": r.final_error_km, "n_predictions": r.n_predictions,
+            # "projected": lost before touchdown - scored against its final
+            # prediction, so it has no final error of its own
+            "truth": r.truth_source,
         } for r in results[offset:offset + limit]]
         return {"summary": _metrics_json(aggregate(results)) if results else None,
                 "flights": flights, "total": len(results),

@@ -43,7 +43,7 @@ def test_write_config_values_preserves_comments(tmp_path):
     # the commented reference lines are still there for later hand-editing
     text = path.read_text()
     assert "# burst_drop_m = 300.0" in text
-    assert "# download_cadence_hours = 6.0" in text
+    assert "# download_cadence_hours = 0.5" in text
 
 
 def test_write_config_values_none_removes_key(tmp_path):

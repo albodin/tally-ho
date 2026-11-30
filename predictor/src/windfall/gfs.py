@@ -63,11 +63,14 @@ log = logging.getLogger(__name__)
 #   hour became a 60-line SSL traceback.
 HERBIE_SOURCES = ["aws", "google", "azure"]
 
-# Typical burst altitudes by sonde type (m), for pre-burst estimates.
+# Typical burst altitudes by sonde type (m), for pre-burst estimates until the
+# receiver has its own per-site history. RS41 / DFM sit at the medians seen
+# on real flights; the old 35 / 33 km put a new install's every pre-burst
+# estimate several km long.
 _TYPE_BURST_ALT = {
-    "RS41": 35_000.0,
+    "RS41": 32_000.0,
     "RS92": 33_000.0,
-    "DFM": 33_000.0,
+    "DFM": 32_000.0,
     "M10": 30_000.0,
     "M20": 30_000.0,
     "IMET": 30_000.0,
@@ -205,10 +208,15 @@ def select_bracketing(
     infos: list[GribFileInfo], when: datetime,
     min_age_hours: float = 0.0,
 ) -> tuple[GribFileInfo, GribFileInfo] | None:
-    """Pick the two files of the *newest cycle* whose valid times bracket
-    ``when`` (clamping to the cycle's ends when ``when`` falls outside). The
-    newest run is always the best forecast; mixing cycles would interpolate
-    between inconsistent model states.
+    """Pick the two files whose valid times bracket ``when``, from the *newest
+    cycle that can bracket it*. The newest run is the best forecast, and mixing
+    cycles would interpolate between inconsistent model states - but a cycle
+    only counts once its files actually surround ``when``: while a new cycle is
+    still downloading (or only partly published) its hours arrive out of
+    order, and taking it on sight meant flying a prediction on winds clamped
+    hours off, or lerped across a multi-hour hole, when the previous cycle had
+    the right pair sitting complete. When no cycle brackets ``when`` the newest
+    one is used with ``when`` clamped to its ends, as before.
 
     Cycles *run after* ``when`` are refused outright - None when nothing else
     exists, never a future cycle. Live this never triggers (runs are always in
@@ -223,22 +231,52 @@ def select_bracketing(
     if not infos:
         return None
     cutoff = when - timedelta(hours=min_age_hours)
-    past = [i.cycle for i in infos if i.cycle <= cutoff]
+    past = sorted({i.cycle for i in infos if i.cycle <= cutoff}, reverse=True)
     if not past:
         log.warning(
             "no GRIB cycle published by %s (publication latency %.1f h) - "
             "refusing the %d future cycle(s) in the cache rather than look ahead",
             when.isoformat(), min_age_hours, len({i.cycle for i in infos}))
         return None
-    cycle = max(past)
-    cands = sorted((i for i in infos if i.cycle == cycle), key=lambda i: i.fxx)
+    max_gap = _bracket_gap_limit(infos)
+    newest: list[GribFileInfo] | None = None
+    for cycle in past:
+        cands = sorted((i for i in infos if i.cycle == cycle), key=lambda i: i.fxx)
+        if newest is None:
+            newest = cands
+        before = [i for i in cands if i.valid_time <= when]
+        after = [i for i in cands if i.valid_time >= when]
+        if before and after and (
+                max_gap is None
+                or after[0].valid_time - before[-1].valid_time <= max_gap):
+            return (before[-1], after[0])
+    # nothing brackets ``when``: the newest cycle, clamped to its ends
+    cands = newest
     before = [i for i in cands if i.valid_time <= when]
     after = [i for i in cands if i.valid_time >= when]
     lo = before[-1] if before else cands[0]
     hi = after[0] if after else cands[-1]
     if not after and when - hi.valid_time > _STALE_GRACE:
-        _warn_stale(cycle, hi.valid_time, when)
+        _warn_stale(cands[0].cycle, hi.valid_time, when)
     return (lo, hi)
+
+
+def _bracket_gap_limit(infos: list[GribFileInfo]) -> timedelta | None:
+    """The widest gap between two files that still counts as a clean bracket:
+    twice the cache's own forecast step (the smallest spacing between
+    consecutive hours of any cycle - 1 h live, 3 h for the outlook's extended
+    files). A wider gap is a hole in a cycle that is still arriving. None when
+    the cache has no two hours of one cycle to measure a step from."""
+    by_cycle: dict[datetime, set[int]] = {}
+    for i in infos:
+        by_cycle.setdefault(i.cycle, set()).add(i.fxx)
+    step: int | None = None
+    for hours in by_cycle.values():
+        fx = sorted(hours)
+        for a, b in zip(fx, fx[1:]):
+            if step is None or b - a < step:
+                step = b - a
+    return timedelta(hours=2 * step) if step else None
 
 
 # Past the newest cycle's last forecast hour select_bracketing clamps (winds
@@ -733,6 +771,98 @@ class CubePairWind:
         return out
 
 
+def select_series(
+    infos: list[GribFileInfo], when: datetime, min_age_hours: float = 0.0,
+    horizon_hours: float = 0.0,
+) -> list[GribFileInfo] | None:
+    """:func:`select_bracketing`'s pair, extended with the same cycle's later
+    forecast hours out to ``when + horizon_hours`` (and one file past it, so
+    the horizon itself is bracketed) - the files a prediction made at ``when``
+    will fly through. A two-file field holds the wind constant past its second
+    valid time; a pre-burst estimate runs two hours beyond that. Stops at the
+    first hole in the cycle (hours still downloading). ``horizon_hours <= 0``
+    is just the pair."""
+    sel = select_bracketing(infos, when, min_age_hours)
+    if sel is None:
+        return None
+    out = [sel[0]] if sel[1].path == sel[0].path else [sel[0], sel[1]]
+    if horizon_hours <= 0.0:
+        return out
+    end = when + timedelta(hours=horizon_hours)
+    step = out[-1].valid_time - out[0].valid_time if len(out) == 2 else None
+    later = sorted((i for i in infos
+                    if i.cycle == out[-1].cycle and i.fxx > out[-1].fxx),
+                   key=lambda i: i.fxx)
+    for nxt in later:
+        if out[-1].valid_time >= end:
+            break
+        gap = nxt.valid_time - out[-1].valid_time
+        if step is not None and gap > 2 * step:
+            break                       # a hole: the hours past it aren't usable yet
+        out.append(nxt)
+        step = step or gap
+    return out
+
+
+class CubeSeriesWind:
+    """A 4-D wind field across several forecast valid times: a chain of
+    :class:`CubePairWind` segments, each serving the times between its two
+    cubes. Same callable / ``batch`` / ``batch_c`` protocol as one pair - a
+    drop-in wherever a pair is used, but a prediction that runs hours past
+    ``t0`` keeps following the forecast instead of freezing at the second
+    file's valid time."""
+
+    def __init__(self, cubes: list[WindCube], t0: datetime):
+        cubes = sorted(cubes, key=lambda c: c.valid_time)
+        if len(cubes) == 1:
+            cubes = [cubes[0], cubes[0]]
+        self._pairs = [CubePairWind(a, b, t0) for a, b in zip(cubes, cubes[1:])]
+        t0s = t0.timestamp()
+        # segment k serves sim times before its second cube's valid time; the
+        # last one serves everything after (clamped, like a lone pair)
+        self._ends = [p.b.valid_time.timestamp() - t0s for p in self._pairs[:-1]]
+        self.a = self._pairs[0].a
+        self.b = self._pairs[-1].b
+
+    def _seg(self, sim_t: float) -> CubePairWind:
+        return self._pairs[bisect.bisect_right(self._ends, sim_t)]
+
+    def __call__(self, lat: float, lon: float, alt: float, sim_t: float = 0.0):
+        return self._seg(sim_t)(lat, lon, alt, sim_t)
+
+    def batch_c(self, lats, lons, alts, sim_t: float = 0.0, shared: bool = False,
+                grounds=None) -> np.ndarray:
+        return self._seg(sim_t).batch_c(lats, lons, alts, sim_t, shared=shared)
+
+    def batch(self, lats, lons, alts, sim_t: float = 0.0, shared: bool = False,
+              grounds=None) -> tuple[np.ndarray, np.ndarray]:
+        return self._seg(sim_t).batch(lats, lons, alts, sim_t, shared=shared)
+
+    def column_levels(self, lat: float, lon: float, sim_t: float = 0.0) -> list[GFSLevel]:
+        return self._seg(sim_t).column_levels(lat, lon, sim_t)
+
+
+def series_field(sel: list[GribFileInfo] | None, when: datetime, load):
+    """The wind field for :func:`select_series`'s files: a :class:`CubePairWind`
+    for the bracketing pair, a :class:`CubeSeriesWind` when later forecast
+    hours follow. ``load(info)`` returns a file's cube or None; an unreadable
+    bracketing file means no field, an unreadable later one just ends the
+    chain there."""
+    if not sel:
+        return None
+    cubes: list[WindCube] = []
+    for k, info in enumerate(sel):
+        cube = load(info)
+        if cube is None:
+            if k < 2:
+                return None
+            break
+        cubes.append(cube)
+    if len(cubes) <= 2:
+        return CubePairWind(cubes[0], cubes[-1], t0=when)
+    return CubeSeriesWind(cubes, t0=when)
+
+
 class StaticGFSSource(GFSWindSource):
     """A fixed profile returned for any location/time - for tests and demos."""
 
@@ -1137,16 +1267,11 @@ class HerbieGFSSource(_CubeCache, GFSWindSource):
             self._inv_at = now
             return self._inv
 
-    def _pair(self, when: datetime, lat: float, lon: float) -> CubePairWind | None:  # pragma: no cover - needs GRIB
-        sel = select_bracketing(self._inventory(), when,
-                                self.cfg.gfs.publication_latency_hours)
-        if sel is None:
-            return None
-        a = self._cube(sel[0], lat, lon)
-        b = a if sel[1].path == sel[0].path else self._cube(sel[1], lat, lon)
-        if a is None or b is None:
-            return None
-        return CubePairWind(a, b, t0=when)
+    def _pair(self, when: datetime, lat: float, lon: float):  # pragma: no cover - needs GRIB
+        sel = select_series(self._inventory(), when,
+                            self.cfg.gfs.publication_latency_hours,
+                            self.cfg.gfs.lookahead_hours)
+        return series_field(sel, when, lambda info: self._cube(info, lat, lon))
 
     def _cube_budget_bytes(self) -> float:
         return max(0.0, self.cfg.gfs.cube_cache_mb) * 1e6
@@ -1512,6 +1637,15 @@ def download_gfs_cycle(
             ).date
         except Exception:
             log.exception("failed to find latest GFS cycle; skipping GFS download")
+            return []
+    if not pinned:
+        # Latest-mode passes run often (see GFSConfig.download_cadence_hours),
+        # so most find the newest cycle already complete in the cache: answer
+        # that from filenames instead of probing the archive once per hour.
+        cyc = run_date if run_date.tzinfo else run_date.replace(tzinfo=timezone.utc)
+        have = {i.fxx for i in scan_inventory(dest, product) if i.cycle == cyc}
+        if have.issuperset(fxx):
+            log.debug("GFS cycle %s already complete in %s", run_date, dest)
             return []
     log.info("downloading GFS for bbox=%s cycle=%s fxx=%s", box, run_date, fxx)
 

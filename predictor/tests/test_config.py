@@ -47,3 +47,12 @@ def test_cross_field_and_list_checks():
     cfg.gfs.download_fxx = ["0", "1"]
     problems = " | ".join(validate_config(cfg))
     assert "b_min" in problems and "quantile" in problems and "download_fxx" in problems
+
+
+def test_point_estimate_must_be_a_known_choice():
+    from windfall.config import Config, validate_config
+
+    cfg = Config()
+    assert validate_config(cfg) == []
+    cfg.ensemble.point_estimate = "median"
+    assert any("point_estimate" in p for p in validate_config(cfg))

@@ -9,7 +9,7 @@ from windfall.config import Config
 from windfall.models import Frame, FlightState
 from tests.conftest import FakeFlightStore as Store
 from windfall.telemetry import parse_frame
-from windfall.tracker import FlightTracker, TrackerEvent
+from windfall.tracker import Flight, FlightTracker, TrackerEvent
 from tests.conftest import simulate_flight
 
 BASE = datetime(2026, 6, 7, tzinfo=timezone.utc)
@@ -859,3 +859,65 @@ def test_same_epoch_frames_from_other_receivers_are_duplicates(caplog):
     assert not any("teleport" in r.getMessage() for r in caplog.records)
     assert fl.glitch_count == 0
     assert fl.last_lat == pytest.approx(last.lat)       # first decode kept
+
+
+def test_burst_frame_rate_is_not_a_descent_sample(flight):
+    """The frame that calls the burst carries a vertical rate fitted over a
+    window still holding the end of the climb - a fraction of the real fall
+    speed. As the only sample it seeded the first post-burst prediction with a
+    chute several times too slow (a 100 km miss on a real flight); descent
+    samples start one frame later, from the restarted window."""
+    cfg = Config()
+    tracker = FlightTracker(cfg)
+    seen_burst = False
+    for fr in (parse_frame(m) for m in flight.frames):
+        fl, events = tracker.update(fr)
+        if TrackerEvent.BURST in events:
+            seen_burst = True
+            assert fl.state == FlightState.DESCENT
+            assert fl.descent_samples == []
+            continue
+        if seen_burst and len(fl.descent_samples) >= 3:
+            break
+    assert seen_burst
+    # every collected sample is a real fall rate: tens of m/s at ~30 km
+    assert min(s.v_obs for s in fl.descent_samples) > 20.0
+
+
+def test_finished_flight_records_its_density_exponent(flight):
+    """At landing the flight's ballistic constant AND the exponent its fall
+    followed are kept - together the per-family chute prior."""
+    cfg = Config()
+    tracker = FlightTracker(cfg)
+    for fr in (parse_frame(m) for m in flight.frames):
+        fl, _ = tracker.update(fr)
+    assert fl.state == FlightState.LANDED
+    assert fl.descent_b == pytest.approx(5.5, rel=0.05)
+    assert fl.descent_alpha == pytest.approx(cfg.descent.density_exponent, abs=0.02)
+    row = fl.to_row()
+    assert row["descent_alpha"] == fl.descent_alpha
+    assert type(fl).from_row(row).descent_alpha == fl.descent_alpha
+
+
+def test_flight_learns_its_variant_from_later_frames():
+    """The variant ("RS41-SG") arrives a few frames after the first fix; the
+    flight takes it when it comes and it survives a restart - the learned
+    chute is keyed on it."""
+    from dataclasses import replace
+
+    tracker = FlightTracker(Config())
+    frames = _frames_from_alts("V1", range(300, 1500, 6))
+    flight = None
+    for i, f in enumerate(frames):
+        if i >= 20:
+            f = replace(f, subtype="RS41-SG")
+        flight, _ = tracker.update(f)
+        if i == 10:
+            assert flight.subtype is None
+    assert flight.type == "RS41" and flight.subtype == "RS41-SG"
+    row = flight.to_row()
+    assert row["subtype"] == "RS41-SG"
+    assert Flight.from_row(row).subtype == "RS41-SG"
+    # a row from before the column existed
+    row.pop("subtype")
+    assert Flight.from_row(row).subtype is None

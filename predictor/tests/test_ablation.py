@@ -123,18 +123,128 @@ def test_bias_corrected_wind_fn_shifts_model_by_measured_delta():
         return (6.0, 2.0)
 
     fn = bias_corrected_wind_fn(prof, model, cfg, t0_epoch=0.0)
-    # at the measurement location/time: model + full bias = the measured wind
+    # at the measurement location/time: model + bias_weight of the offset
     u, v = fn(45.0, 7.0, 5_000.0, 0.0)
-    assert u == pytest.approx(10.0) and v == pytest.approx(0.0)
-    # far downwind the correction decays toward the raw model
-    u_far, _ = fn(45.0, 9.5, 5_000.0, 0.0)   # ~200 km east
-    assert 6.0 < u_far < 8.0
+    assert u == pytest.approx(6.0 + cfg.bias_weight * 4.0, abs=0.02)
+    assert v == pytest.approx(2.0 - cfg.bias_weight * 2.0, abs=0.02)
+    # the offset is trusted far downwind: still about half of it ~200 km east
+    u_far, _ = fn(45.0, 9.5, 5_000.0, 0.0)
+    assert 6.0 + 1.0 < u_far < u
+    # ...and fades with the age of the sample
+    u_old, _ = fn(45.0, 7.0, 5_000.0, 4 * 3600.0)
+    assert 6.0 < u_old < 6.0 + 0.5 * cfg.bias_weight * 4.0
     # outside the measured range: pure model
     assert fn(45.0, 7.0, 20_000.0, 0.0) == (6.0, 2.0)
-    # AGL floor forces pure model down low
+    # the two samples are 5 km apart - a hole: between them, pure model
+    assert fn(45.0, 7.0, 7_500.0, 0.0) == (6.0, 2.0)
+    # near the ground the correction tapers to bias_floor_weight of itself
     fn_g = bias_corrected_wind_fn(prof, model, cfg, t0_epoch=0.0,
-                                  ground_fn=lambda la, lo: 4_000.0)
-    assert fn_g(45.0, 7.0, 5_000.0, 0.0) == (6.0, 2.0)
+                                  ground_fn=lambda la, lo: 5_000.0)
+    u_g, _ = fn_g(45.0, 7.0, 5_000.0, 0.0)
+    assert u_g == pytest.approx(
+        6.0 + cfg.bias_floor_weight * cfg.bias_weight * 4.0, abs=0.05)
+    # full weight again once well above the floor
+    fn_hi = bias_corrected_wind_fn(prof, model, cfg, t0_epoch=0.0,
+                                   ground_fn=lambda la, lo: 0.0)
+    assert fn_hi(45.0, 7.0, 5_000.0, 0.0)[0] == pytest.approx(u, abs=0.02)
+
+
+def test_bias_correction_interpolates_the_offset_between_bins():
+    from windfall.profile import bias_corrected_wind_fn
+
+    prof = FlightProfile()
+    prof.add_sample(5_025.0, 10.0, 0.0, lat=45.0, lon=7.0, t=0.0)    # offset +4
+    prof.add_sample(5_175.0, 14.0, 0.0, lat=45.0, lon=7.0, t=0.0)    # offset +8
+    cfg = ProfileConfig()
+    cfg.bias_weight = 1.0
+    fn = bias_corrected_wind_fn(prof, lambda *a: (6.0, 0.0), cfg, t0_epoch=0.0)
+    mid = fn(45.0, 7.0, 5_100.0, 0.0)[0]          # halfway between bin centres
+    assert mid == pytest.approx(6.0 + 6.0, abs=0.05)
+
+
+def test_bias_correction_uses_supplied_residuals_and_model_time():
+    """The offset is measured against the model at the layer's own time. A
+    prediction-time field clamps to its earliest hour; ``model_at`` asks the
+    right one, and the per-flight cache makes repeats free."""
+    from windfall.profile import ascent_residuals, bias_corrected_wind_fn
+
+    prof = FlightProfile()
+    for alt in (5_025.0, 5_175.0, 5_325.0):
+        prof.add_sample(alt, 10.0, 0.0, lat=45.0, lon=7.0, t=1_000.0)
+    calls = []
+
+    def model_at(lat, lon, alt, epoch):
+        calls.append(epoch)
+        return (7.0, 0.0)                         # the model at the layer's time
+
+    def field(lat, lon, alt, sim_t):
+        return (3.0, 0.0)                         # the model "now" (clamped)
+
+    cache: dict = {}
+    res = ascent_residuals(prof, field, t0_epoch=5_000.0, model_at=model_at, cache=cache)
+    assert set(res.values()) == {(3.0, 0.0)} and calls == [1_000.0] * 3
+    # nothing changed: no model lookups at all
+    assert ascent_residuals(prof, field, t0_epoch=5_010.0, model_at=model_at,
+                            cache=cache) == res
+    assert len(calls) == 3
+    # one bin gains a sample: only that bin is looked up again
+    prof.add_sample(5_175.0, 12.0, 0.0, lat=45.0, lon=7.0, t=1_000.0)
+    ascent_residuals(prof, field, t0_epoch=5_020.0, model_at=model_at, cache=cache)
+    assert len(calls) == 4
+    # without model_at the field itself is asked, at the (negative) sim time
+    assert set(ascent_residuals(prof, field, t0_epoch=5_000.0).values()) == {(7.0, 0.0), (8.0, 0.0)}
+
+    cfg = ProfileConfig()
+    cfg.bias_weight = 1.0
+    cfg.bias_age_s = 1e12
+    fn = bias_corrected_wind_fn(prof, field, cfg, t0_epoch=5_000.0, residuals=res)
+    assert fn(45.0, 7.0, 5_025.0, 0.0)[0] == pytest.approx(3.0 + 3.0, abs=0.01)
+
+
+def test_bias_correction_batch_matches_scalar():
+    """The vectorised ensemble's batched path gives what the scalar integrator
+    gets, member for member - weights, taper, holes and range edges included."""
+    import numpy as np
+
+    from windfall.profile import bias_corrected_wind_fn
+
+    prof = FlightProfile()
+    for k in range(40):                           # 3-9 km, measured drifting east
+        alt = 3_075.0 + 150.0 * k
+        prof.add_sample(alt, 10.0 + 0.2 * k, 3.0 - 0.1 * k,
+                        lat=45.0 + 0.002 * k, lon=7.0 + 0.004 * k, t=100.0 * k)
+    for k in range(60, 80):                       # a hole, then 12-15 km
+        alt = 3_075.0 + 150.0 * k
+        prof.add_sample(alt, 25.0, -4.0, lat=45.2, lon=7.4, t=100.0 * k)
+
+    def model(lat, lon, alt, sim_t=0.0):
+        return (6.0 + 1e-4 * alt + 3.0 * (lon - 7.0), 2.0 - 2.0 * (lat - 45.0))
+
+    cfg = ProfileConfig()
+    ground = lambda la, lo: 1_200.0 + 400.0 * (lo - 7.0)   # noqa: E731
+    fn = bias_corrected_wind_fn(prof, model, cfg, t0_epoch=9_000.0, ground_fn=ground)
+    rng = np.random.default_rng(3)
+    n = 400
+    lats = 45.0 + rng.uniform(-0.3, 0.8, n)
+    lons = 7.0 + rng.uniform(-0.5, 1.5, n)
+    alts = rng.uniform(500.0, 17_000.0, n)
+    want = np.array([fn(float(la), float(lo), float(a), 300.0)
+                     for la, lo, a in zip(lats, lons, alts)])
+    for kwargs in ({}, {"shared": False},
+                   {"grounds": np.array([ground(la, lo) for la, lo in zip(lats, lons)])}):
+        gu, gv = fn.batch(lats, lons, alts, 300.0, **kwargs)
+        # 10 m altitude rows + equirectangular distance: a few cm/s
+        assert np.max(np.abs(gu - want[:, 0])) < 0.08
+        assert np.max(np.abs(gv - want[:, 1])) < 0.08
+    c = fn.batch_c(lats, lons, alts, 300.0)
+    assert np.allclose(c.real, gu) and np.allclose(c.imag, gv)
+    # the correction is actually doing something in-range, nothing in the hole
+    corrected = np.abs(want[:, 0] - np.array([model(la, lo, a)[0]
+                                              for la, lo, a in zip(lats, lons, alts)]))
+    in_low = (alts > 3_200.0) & (alts < 8_800.0)
+    in_hole = (alts > 9_800.0) & (alts < 11_300.0)
+    assert corrected[in_low].min() > 0.3
+    assert corrected[in_hole].max() == 0.0
 
 
 def test_bias_mode_end_to_end_replay():

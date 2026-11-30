@@ -46,7 +46,8 @@ from .gfs import (
     make_gfs_source,
     promote_staged,
     scan_inventory,
-    select_bracketing,
+    select_series,
+    series_field,
     staged_target,
     staging_dir,
 )
@@ -76,6 +77,9 @@ class LambertGrid:
     dy: float
     nx: int
     ny: int
+    # GRIB's uvRelativeToGrid flag: the wind components point along the grid's
+    # own x/y axes, not east/north. True for every operational HRRR file.
+    uv_grid_relative: bool = True
 
     R_SPHERE = 6_371_229.0   # GRIB2 sphere for NCEP LCC grids
 
@@ -111,7 +115,8 @@ class LambertGrid:
         rho0 = rf / math.tan(math.pi / 4 + lad / 2) ** n
         grid = cls(n=n, rf=rf, rho0=rho0, lon0_rad=lov, x0=0.0, y0=0.0,
                    dx=get("GRIB_DxInMetres"), dy=get("GRIB_DyInMetres"),
-                   nx=nx, ny=ny)
+                   nx=nx, ny=ny,
+                   uv_grid_relative=bool(int(attrs.get("GRIB_uvRelativeToGrid", 1))))
         grid.y0, grid.x0 = grid.proj(
             get("GRIB_latitudeOfFirstGridPointInDegrees"),
             get("GRIB_longitudeOfFirstGridPointInDegrees"))
@@ -126,6 +131,17 @@ class LambertGrid:
         x = rho * math.sin(a)
         y = self.rho0 - rho * math.cos(a)
         return (y - self.y0, x - self.x0)
+
+    def rotation(self, y: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(cos, sin)`` of the angle from true north to grid north at the
+        grid points ``y`` x ``x`` (metres on this grid's axes), shaped
+        ``(len(y), len(x))``. On a Lambert grid "up" only means north on the
+        central meridian; away from it the axes turn by ``n * (lon - lon0)`` -
+        more than 20 degrees toward the HRRR grid's east and west edges."""
+        ya = np.asarray(y, dtype=float)[:, None] + self.y0
+        xa = np.asarray(x, dtype=float)[None, :] + self.x0
+        ang = np.arctan2(xa, self.rho0 - ya)
+        return np.cos(ang), np.sin(ang)
 
     def y_axis(self) -> np.ndarray:
         return np.arange(self.ny, dtype=float) * self.dy
@@ -250,15 +266,10 @@ class HerbieHRRRSource(_CubeCache, GFSWindSource):
             log.debug("(%.2f, %.2f) is outside the HRRR grid; using fallback winds",
                       lat, lon)
             return None
-        sel = select_bracketing(self._inventory(), when,
-                                self.cfg.hrrr.publication_latency_hours)
-        if sel is None:
-            return None
-        a = self._cube(sel[0], lat, lon)
-        b = a if sel[1].path == sel[0].path else self._cube(sel[1], lat, lon)
-        if a is None or b is None:
-            return None
-        return CubePairWind(a, b, t0=when)
+        sel = select_series(self._inventory(), when,
+                            self.cfg.hrrr.publication_latency_hours,
+                            self.cfg.hrrr.lookahead_hours)
+        return series_field(sel, when, lambda info: self._cube(info, lat, lon))
 
     def _cube(self, info: GribFileInfo, lat: float, lon: float) -> WindCube | None:
         # window-bucketed cache: flights within the same ~1° share a cube, and
@@ -281,20 +292,80 @@ class HerbieHRRRSource(_CubeCache, GFSWindSource):
             with mmstore.DECODE_GATE:
                 grids: dict[str, VarGrid | None] = {}
                 proj = None
-                for short in ("u", "v", "gh", "t"):
-                    got = self._read_var(xr, info.path, short, lat, lon)
-                    if got is None:
-                        grids[short] = None
-                        continue
-                    grids[short], grid = got
-                    proj = proj or grid.proj
+                lam: LambertGrid | None = None
+                both = self._read_vars(xr, info.path, lat, lon)
+                if both is not None:
+                    grids, lam = both
+                    proj = lam.proj
+                else:
+                    # the variables don't share one level set (or the combined
+                    # open failed): one header scan per variable instead
+                    for short in ("u", "v", "gh", "t"):
+                        got = self._read_var(xr, info.path, short, lat, lon)
+                        if got is None:
+                            grids[short] = None
+                            continue
+                        grids[short], grid = got
+                        proj = proj or grid.proj
+                        if short == "u":
+                            lam = grid
                 cube = assemble_cube(info.valid_time, proj=proj, **grids)
+                if cube is not None and lam is not None:
+                    winds_to_earth(cube, lam)
         except Exception as exc:
             # transient-absent in the cache (see _CubeCache._cached_cube)
             raise RuntimeError(f"failed to load HRRR cube from {info.path}") from exc
         if cube is None:
             log.warning("HRRR file %s has no usable wind levels", info.path)
         return cube
+
+    def _read_vars(self, xr, path: str, lat: float, lon: float):  # pragma: no cover - needs GRIB
+        """All four variables' windows from **one** cfgrib open - ``(grids,
+        grid)`` - or None when that can't be trusted and they must be read one
+        by one. Each open re-scans every message header of a full-CONUS file;
+        the downloader's level-subset files carry u/v/gh/t on the same levels,
+        so one open reads them all - about a fifth less CPU per cube on a real
+        file (10.5 s vs 12.8 s; decoding the 160 full-grid messages is the
+        rest). cfgrib silently drops variables whose levels conflict -
+        detected by u/v going missing, like
+        :meth:`HerbieGFSSource._read_vars`."""
+        try:
+            ds = xr.open_dataset(
+                path, engine="cfgrib",
+                backend_kwargs={"indexpath": "", "filter_by_keys": {
+                    "typeOfLevel": "isobaricInhPa"}},
+            )
+        except Exception:
+            return None
+        try:
+            if "u" not in ds or "v" not in ds:
+                return None
+            da = ds["u"]
+            ny, nx = da.sizes.get("y", 0), da.sizes.get("x", 0)
+            if not (ny and nx):
+                return None
+            grid = LambertGrid.from_attrs(dict(da.attrs), nx=nx, ny=ny)
+            ysl, xsl = grid.window(lat, lon, self.cfg.hrrr.window_deg)
+            if ysl.start >= ysl.stop or xsl.start >= xsl.stop:
+                return None        # off the grid: let the per-variable path say so
+            levels = np.atleast_1d(ds["isobaricInhPa"].values).astype(float)
+            ys, xs = grid.y_axis()[ysl], grid.x_axis()[xsl]
+            out: dict[str, VarGrid | None] = {}
+            for short in ("u", "v", "gh", "t"):
+                if short not in ds:
+                    out[short] = None
+                    continue
+                vals = ds[short].isel(y=ysl, x=xsl).values
+                if vals.ndim == 2:
+                    vals = vals[None]
+                out[short] = VarGrid(lats=ys, lons=xs, levels_hpa=levels,
+                                     vals=np.asarray(vals, dtype=float))
+            return out, grid
+        except Exception:
+            log.exception("combined HRRR read failed for %s; reading per-variable", path)
+            return None
+        finally:
+            ds.close()
 
     def _read_var(self, xr, path: str, short: str, lat: float, lon: float):  # pragma: no cover - needs GRIB
         """One variable's (level, y, x) window around (lat, lon), plus the
@@ -337,11 +408,33 @@ class HerbieHRRRSource(_CubeCache, GFSWindSource):
             ds.close()
 
 
+def winds_to_earth(cube: WindCube, grid: LambertGrid) -> None:
+    """Turn a projected cube's wind components from grid-relative (along the
+    Lambert grid's x/y axes, as HRRR files store them) to east/north, in
+    place. Everything downstream - the measured profile, GFS, the integrator
+    - works in east/north; unrotated, HRRR winds away from the grid's central
+    meridian point up to 20 degrees off, tens of percent of the wind speed as
+    error. No-op for a file that already carries earth-relative winds."""
+    if not grid.uv_grid_relative or cube.proj is None:
+        return
+    c, s = grid.rotation(cube.lats, cube.lons)
+    c = c.astype(cube.u.dtype, copy=False)
+    s = s.astype(cube.u.dtype, copy=False)
+    u = cube.u * c
+    u += cube.v * s
+    v = cube.v * c
+    v -= cube.u * s
+    cube.u, cube.v = u, v
+
+
 # ---- HRRR-over-GFS composition ------------------------------------------------
 
 def blend_fields(primary, fallback, ceiling_m: float, ramp_m: float):
     """A 4-D wind callable sampling ``primary`` below ``ceiling_m - ramp_m``,
-    ``fallback`` above ``ceiling_m``, linearly blended in between."""
+    ``fallback`` above ``ceiling_m``, linearly blended in between. Carries the
+    ``.batch`` / ``.batch_c`` protocol when both fields do, so ensembles over
+    the composite stay on the vectorised path instead of sampling member by
+    member."""
     lo = ceiling_m - max(ramp_m, 1.0)
 
     def wind(lat: float, lon: float, alt: float, sim_t: float = 0.0):
@@ -354,6 +447,42 @@ def blend_fields(primary, fallback, ceiling_m: float, ramp_m: float):
         fu, fv = fallback(lat, lon, alt, sim_t)
         return (w * pu + (1.0 - w) * fu, w * pv + (1.0 - w) * fv)
 
+    p_batch = getattr(primary, "batch_c", None)
+    f_batch = getattr(fallback, "batch_c", None)
+    if p_batch is None or f_batch is None:
+        return wind
+
+    def batch_c(lats, lons, alts, sim_t: float = 0.0, shared: bool = False,
+                grounds=None) -> np.ndarray:
+        alts = np.asarray(alts, dtype=float)
+        # an ensemble's members sit within a few hundred metres of each other
+        # in altitude: almost every call is wholly one side of the seam
+        a_min, a_max = float(alts.min()), float(alts.max())
+        if a_max <= lo:
+            return p_batch(lats, lons, alts, sim_t, shared=shared)
+        if a_min >= ceiling_m:
+            return f_batch(lats, lons, alts, sim_t, shared=shared)
+        lats = np.asarray(lats, dtype=float)
+        lons = np.asarray(lons, dtype=float)
+        w = np.clip((ceiling_m - alts) / (ceiling_m - lo), 0.0, 1.0)
+        out = np.zeros(alts.shape[0], dtype=np.complex128)
+        need_p = w > 0.0
+        need_f = w < 1.0
+        if need_p.any():
+            out[need_p] += w[need_p] * p_batch(lats[need_p], lons[need_p],
+                                               alts[need_p], sim_t, shared=shared)
+        if need_f.any():
+            out[need_f] += (1.0 - w[need_f]) * f_batch(
+                lats[need_f], lons[need_f], alts[need_f], sim_t, shared=shared)
+        return out
+
+    def batch(lats, lons, alts, sim_t: float = 0.0, shared: bool = False,
+              grounds=None):
+        wc = batch_c(lats, lons, alts, sim_t, shared=shared)
+        return wc.real, wc.imag
+
+    wind.batch_c = batch_c
+    wind.batch = batch
     return wind
 
 

@@ -34,8 +34,8 @@ from datetime import datetime, timedelta
 import numpy as np
 
 from .config import Config
-from .descent import DescentModel
-from .ensemble import EnsembleLanding, _b_sigma_rel, _summarise
+from .descent import ALPHA_MAX, ALPHA_MIN, DescentModel
+from .ensemble import EnsembleLanding, _b_sigma_rel, _summarise, corrected_scale
 from .geo import normalize_lon
 from .integrator import WindFn
 from .models import EARTH_RADIUS_M
@@ -64,7 +64,8 @@ def _resolve_sigmas(cfg: Config, stats):
         def clip(x):
             return min(max(x, floor), cap)
 
-        return (clip(stats.sigma_mps), clip(ec.wind_stats_extrap_k * stats.sigma_mps),
+        return (clip(stats.sigma_mps * corrected_scale(cfg, stats)),
+                clip(ec.wind_stats_extrap_k * stats.sigma_mps),
                 clip(stats.bias_pc_mps), max(stats.corr_len_m, 1.0))
     return (ec.wind_sigma_measured_mps, ec.wind_sigma_extrapolated_mps,
             ec.wind_bias_sigma_mps, max(ec.wind_corr_length_m, 1.0))
@@ -95,6 +96,7 @@ class _MemberWind:
         self.sig_extrap = sig_extrap
         self.corr_l = corr_l
         self.sigma_extrap_arr = np.full(n, sig_extrap)
+        self.inside_scale = corrected_scale(cfg, stats)
         self.bias_c = (nrng.normal(0.0, bias_sigma, n)
                        + 1j * nrng.normal(0.0, bias_sigma, n))
         self.e_c = np.zeros(n, dtype=np.complex128)
@@ -156,10 +158,13 @@ class _MemberWind:
             else:
                 wc = np.zeros(n, dtype=np.complex128)
                 wc[idx] = ac
+        bias = self.bias_c
         if self.measured_range is not None:
             inside = ((a_a >= self.measured_range[0])
                       & (a_a < self.measured_range[1]))
             sigma = np.where(inside, self.sig_meas, self.sig_extrap)
+            if self.inside_scale != 1.0:
+                bias = np.where(inside, self.inside_scale, 1.0) * bias
         else:
             sigma = self.sigma_extrap_arr
         # one draw of 2n reals viewed as n complex: re/im stay iid N(0,1)
@@ -172,7 +177,22 @@ class _MemberWind:
             q = sigma * np.sqrt(np.maximum(0.0, 1.0 - a1 * a1))
             self.e_c = a1 * self.e_c + q * s
         self.last_alt = a_a
-        return wc + self.bias_c + self.e_c
+        return wc + bias + self.e_c
+
+
+def _member_exponents(B, alpha: float, alpha_sigma: float,
+                      rho_anchor: float | None, nrng, n: int):
+    """Per-member ``(B, -alpha)`` for ``v = B * rho ** -alpha`` - the batched
+    twin of :func:`windfall.ensemble._perturbed_model`'s exponent draw. With no
+    spread the exponent stays one scalar (and no random numbers are drawn, so a
+    fixed-exponent run is unchanged); with one, each member's exponent pivots
+    about ``rho_anchor``, where the fall speed is observed."""
+    if alpha_sigma <= 0.0:
+        return B, -float(alpha)
+    a_k = np.clip(alpha + nrng.normal(0.0, alpha_sigma, n), ALPHA_MIN, ALPHA_MAX)
+    if rho_anchor is not None and rho_anchor > 0.0:
+        B = B * rho_anchor ** (a_k - alpha)
+    return B, -a_k
 
 
 def _ground_at(ground_fn, phi_a, lam_a, mask, n):
@@ -210,6 +230,7 @@ def ensemble_descent_vec(
     n: int | None = None,
     measured_range: tuple[float, float] | None = None,
     stats=None,
+    center: tuple[float, float] | None = None,
 ) -> EnsembleLanding | None:
     """Vectorised twin of :func:`windfall.ensemble.ensemble_descent`."""
     n = n if n is not None else cfg.ensemble.n_members
@@ -224,6 +245,8 @@ def ensemble_descent_vec(
     # --- batched perturbations (drawn once) ---
     rel = _b_sigma_rel(descent, cfg)
     B = descent.b * np.exp(nrng.normal(0.0, rel, n))
+    B, nexp = _member_exponents(B, descent.alpha, descent.alpha_sigma,
+                                descent.rho_anchor, nrng, n)
     B = np.clip(B, cfg.descent.b_min, cfg.descent.b_max)
 
     # --- measured column on a fine altitude grid (alt-keyed → batchable) ---
@@ -270,9 +293,9 @@ def ensemble_descent_vec(
         steps += 1
         rho1 = np.interp(a, grid, dens_g)
         if dens_pos:
-            v1 = B * rho1 ** -0.5
+            v1 = B * rho1 ** nexp
         else:
-            v1 = np.where(rho1 > 0.0, B * np.where(rho1 > 0.0, rho1, 1.0) ** -0.5, 0.0)
+            v1 = np.where(rho1 > 0.0, B * np.where(rho1 > 0.0, rho1, 1.0) ** nexp, 0.0)
         wc1 = wind.eval(phi, lam, a, active, sim_t, last_ground)
         cphi = np.cos(_clip_lat(phi))
 
@@ -281,9 +304,9 @@ def ensemble_descent_vec(
         a_p = a - v1 * dt
         rho2 = np.interp(a_p, grid, dens_g)
         if dens_pos:
-            v2 = B * rho2 ** -0.5
+            v2 = B * rho2 ** nexp
         else:
-            v2 = np.where(rho2 > 0.0, B * np.where(rho2 > 0.0, rho2, 1.0) ** -0.5, v1)
+            v2 = np.where(rho2 > 0.0, B * np.where(rho2 > 0.0, rho2, 1.0) ** nexp, v1)
         wc2 = wind.eval(phi_p, lam_p, a_p, active, sim_t + dt, last_ground)
 
         vd = 0.5 * (v1 + v2)
@@ -328,7 +351,7 @@ def ensemble_descent_vec(
 
     landings = [(float(llat[i]), float(llon[i]), t0 + timedelta(seconds=float(lsec[i])))
                 for i in range(n) if landed[i]]
-    return _summarise(landings, n, ec.quantile)
+    return _summarise(landings, n, ec.quantile, center)
 
 
 def ensemble_preburst_vec(
@@ -348,16 +371,23 @@ def ensemble_preburst_vec(
     n: int | None = None,
     measured_range: tuple[float, float] | None = None,
     stats=None,
+    alpha: float | None = None,
+    alpha_sigma: float = 0.0,
+    b_sigma_rel: float | None = None,
+    center: tuple[float, float] | None = None,
+    rate_shape: tuple[list, list] | None = None,
 ) -> EnsembleLanding | None:
     """Vectorised twin of :func:`windfall.ensemble.ensemble_preburst`."""
     landings, n_req = preburst_landings_vec(
         lat=lat, lon=lon, alt=alt, t0=t0, burst_alt=burst_alt,
         ascent_rate=ascent_rate, default_b=default_b, profile=profile,
         ground_fn=ground_fn, cfg=cfg, wind_fn=wind_fn, rng=rng, n=n,
-        measured_range=measured_range, stats=stats)
+        measured_range=measured_range, stats=stats,
+        alpha=alpha, alpha_sigma=alpha_sigma, b_sigma_rel=b_sigma_rel,
+        rate_shape=rate_shape)
     if n_req < 1:
         return None
-    return _summarise(landings, n_req, cfg.ensemble.quantile)
+    return _summarise(landings, n_req, cfg.ensemble.quantile, center)
 
 
 def preburst_landings_vec(
@@ -377,6 +407,10 @@ def preburst_landings_vec(
     n: int | None = None,
     measured_range: tuple[float, float] | None = None,
     stats=None,
+    alpha: float | None = None,
+    alpha_sigma: float = 0.0,
+    b_sigma_rel: float | None = None,
+    rate_shape: tuple[list, list] | None = None,
 ) -> tuple[list[tuple[float, float, datetime]], int]:
     """Raw member landing points ``[(lat, lon, eta), ...]`` of the pre-burst
     ensemble, with the requested member count as denominator (members that
@@ -409,7 +443,13 @@ def preburst_landings_vec(
         0.5, ascent_rate * np.exp(nrng.normal(0.0, ec.ascent_rate_sigma_rel, n)))
     burst = np.maximum(
         alt + 100.0, burst_alt + nrng.normal(0.0, ec.burst_alt_sigma_m, n))
-    B = default_b * np.exp(nrng.normal(0.0, ec.b_sigma_rel_preburst, n))
+    b_rel = ec.b_sigma_rel_preburst if b_sigma_rel is None else b_sigma_rel
+    B = default_b * np.exp(nrng.normal(0.0, b_rel, n))
+    # an assumed chute is anchored at rho = 1 (where b is defined), not at an
+    # observed speed, so the exponent draw leaves B alone
+    B, nexp = _member_exponents(
+        B, cfg.descent.density_exponent if alpha is None else alpha,
+        alpha_sigma, None, nrng, n)
     B = np.clip(B, cfg.descent.b_min, cfg.descent.b_max)
 
     # --- density/measured wind on a fine grid up to the highest burst ---
@@ -426,6 +466,11 @@ def preburst_landings_vec(
     wind = _MemberWind(wind_fn=wind_fn, profile=profile, cfg=cfg, nrng=nrng, n=n,
                        measured_range=measured_range, stats=stats,
                        grid=grid, wc_g=wc_g)
+
+    # the learned climb profile, as a rate multiplier on the same 10 m grid
+    shape_g = (None if rate_shape is None
+               else np.interp(grid, np.asarray(rate_shape[0], dtype=float),
+                              np.asarray(rate_shape[1], dtype=float)))
 
     phi = np.full(n, math.radians(lat))
     lam = np.full(n, math.radians(lon))
@@ -452,27 +497,30 @@ def preburst_landings_vec(
         steps += 1
         rho1 = np.interp(a, grid, dens_g)
         if dens_pos:
-            v1 = B * rho1 ** -0.5
+            v1 = B * rho1 ** nexp
         else:
-            v1 = np.where(rho1 > 0.0, B * np.where(rho1 > 0.0, rho1, 1.0) ** -0.5, 0.0)
+            v1 = np.where(rho1 > 0.0, B * np.where(rho1 > 0.0, rho1, 1.0) ** nexp, 0.0)
         wc1 = wind.eval(phi, lam, a, active, sim_t, last_ground)
         cphi = np.cos(_clip_lat(phi))
 
-        # signed vertical rate: ascenders climb at their constant perturbed
-        # rate (no Heun averaging needed - it is altitude-independent, exactly
-        # like integrate_ascent), descenders fall at the density-fed B rate
-        w1 = np.where(ascending, rate, -v1)
+        # signed vertical rate: ascenders climb at their perturbed rate - times
+        # the climb profile's multiplier at their altitude, when there is one
+        # (evaluated at the step's start, exactly like integrate_ascent) -
+        # descenders fall at the density-fed B rate
+        up = rate if shape_g is None else np.maximum(
+            0.1, rate * np.interp(a, grid, shape_g))
+        w1 = np.where(ascending, up, -v1)
         phi_p = _clip_lat(phi + wc1.imag * (dt / R))
         lam_p = lam + wc1.real * (dt / R) / cphi
         a_p = a + w1 * dt
         rho2 = np.interp(a_p, grid, dens_g)
         if dens_pos:
-            v2 = B * rho2 ** -0.5
+            v2 = B * rho2 ** nexp
         else:
-            v2 = np.where(rho2 > 0.0, B * np.where(rho2 > 0.0, rho2, 1.0) ** -0.5, v1)
+            v2 = np.where(rho2 > 0.0, B * np.where(rho2 > 0.0, rho2, 1.0) ** nexp, v1)
         wc2 = wind.eval(phi_p, lam_p, a_p, active, sim_t + dt, last_ground)
 
-        w = np.where(ascending, rate, -0.5 * (v1 + v2))
+        w = np.where(ascending, up, -0.5 * (v1 + v2))
         wc = 0.5 * (wc1 + wc2)
 
         prev_a = a

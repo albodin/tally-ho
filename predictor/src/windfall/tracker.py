@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import copy
 import enum
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Callable, Protocol
 
 from .atmosphere import measured_density
+from .climb import record_mark
 from .config import Config
 from .geo import haversine_km
 from .kinematics import segment, windowed_vertical_rate
@@ -73,6 +75,11 @@ class Flight:
     serial: str
     launch_day: date
     type: str | None = None
+    # The sonde's variant ("RS41-SG", "RS41-NG", "DFM17") once a frame names
+    # it - it arrives a little after the first fix. Variants of one type are
+    # rigged differently enough to fall at very different speeds, so the
+    # learned chute is keyed on it (see windfall.climatology).
+    subtype: str | None = None
     state: FlightState = FlightState.ASCENT
     first_seen: datetime | None = None
     last_seen: datetime | None = None
@@ -86,6 +93,14 @@ class Flight:
     last_t: float | None = None
     last_vrate: float | None = None      # most recent derived vertical rate, m/s
     descent_b: float | None = None       # ballistic constant fitted at landing
+    # Density exponent the whole descent followed (see windfall.descent), set
+    # with descent_b once the flight is over - the per-family prior's input.
+    # None when too little of the column was watched to measure one.
+    descent_alpha: float | None = None
+    # ``[alt, t]`` each time the climb entered a new kilometre (see
+    # windfall.climb): this flight's climb-rate profile, and - once it is
+    # over - one more sample of what its launch site's balloons do.
+    climb_marks: list = field(default_factory=list)
     burst_t: float | None = None         # sonde time at burst detection (epoch s)
     landed_alt: float | None = None      # altitude when LANDED was declared (stable re-ascent anchor)
     # True when LANDED came from the silence sweep rather than telemetry
@@ -139,6 +154,7 @@ class Flight:
         snap.descent_samples = list(self.descent_samples)
         snap.alt_window = list(self.alt_window)
         snap.ascent_rates = list(self.ascent_rates)
+        snap.climb_marks = list(self.climb_marks)
         return snap
 
     def to_row(self) -> dict:
@@ -146,6 +162,7 @@ class Flight:
             "serial": self.serial,
             "launch_day": self.launch_day.isoformat(),
             "type": self.type,
+            "subtype": self.subtype,
             "state": self.state.value,
             "first_seen": self.first_seen.isoformat() if self.first_seen else None,
             "last_seen": self.last_seen.isoformat() if self.last_seen else None,
@@ -154,6 +171,8 @@ class Flight:
             "burst_alt": self.burst_alt,
             "burst_t": self.burst_t,
             "descent_b": self.descent_b,
+            "descent_alpha": self.descent_alpha,
+            "climb_marks": json.dumps(self.climb_marks) if self.climb_marks else None,
             "max_alt": None if self.max_alt == float("-inf") else self.max_alt,
             "last_lat": self.last_lat,
             "last_lon": self.last_lon,
@@ -172,6 +191,7 @@ class Flight:
             serial=row["serial"],
             launch_day=date.fromisoformat(row["launch_day"]),
             type=row["type"],
+            subtype=row.get("subtype"),
             state=FlightState(row["state"]),
             first_seen=_dt(row["first_seen"]),
             last_seen=_dt(row["last_seen"]),
@@ -180,11 +200,24 @@ class Flight:
             burst_alt=row["burst_alt"],
             burst_t=row.get("burst_t"),
             descent_b=row.get("descent_b"),
+            descent_alpha=row.get("descent_alpha"),
+            climb_marks=_load_marks(row.get("climb_marks")),
             max_alt=float("-inf") if row["max_alt"] is None else row["max_alt"],
             last_lat=row["last_lat"],
             last_lon=row["last_lon"],
             last_alt=row["last_alt"],
         )
+
+
+def _load_marks(raw) -> list:
+    """Climb marks from a flights row (JSON text), tolerating junk."""
+    if not raw:
+        return []
+    try:
+        marks = json.loads(raw) if isinstance(raw, str) else list(raw)
+        return [[float(a), float(t)] for a, t in marks]
+    except (TypeError, ValueError):
+        return []
 
 
 # Frames closer together than this are the same fix (see _is_glitch).
@@ -489,6 +522,7 @@ class FlightTracker:
                 # the close-out fit was premature - refit at the real landing
                 # with the full descent's samples
                 flight.descent_b = None
+                flight.descent_alpha = None
                 return flight, [TrackerEvent.RESUMED]
             if flight.state != FlightState.LANDED or not self._is_new_ascent(flight, frame):
                 return flight, []
@@ -548,6 +582,8 @@ class FlightTracker:
         return flight
 
     def _apply_frame(self, flight: Flight, frame: Frame, events: list[TrackerEvent]) -> None:
+        if frame.subtype and frame.subtype != flight.subtype:
+            flight.subtype = frame.subtype
         if flight.first_seen is None:
             flight.first_seen = frame.dt
             flight.first_alt = frame.alt
@@ -574,6 +610,7 @@ class FlightTracker:
             flight.ascent_rates.append(vrate)
             if len(flight.ascent_rates) > 600:
                 del flight.ascent_rates[:300]
+            record_mark(flight.climb_marks, frame.alt, frame.t)
 
         # Build the ascent/float wind+density profile. During
         # DESCENT the falling payload is itself a wind measurement - newer and
@@ -592,6 +629,7 @@ class FlightTracker:
                 self._persist(flight, profile=True)
 
         # --- transitions ---
+        was_descending = flight.state == FlightState.DESCENT
         if flight.state in (FlightState.ASCENT, FlightState.FLOAT):
             self._maybe_burst(flight, frame, vrate, events)
         if flight.state == FlightState.ASCENT:
@@ -601,7 +639,14 @@ class FlightTracker:
             if self._maybe_revert_burst(flight, frame):
                 pass  # was a transient dip, not a burst - now ASCENT again
             elif vrate is not None and vrate < 0:
-                self._collect_descent(flight, frame, vrate)
+                # The frame that calls the burst carries a rate fitted over a
+                # window still holding the last of the climb - a fraction of
+                # the real fall speed (12 m/s against 36 on a real flight).
+                # As the flight's only sample it seeded the first prediction
+                # after burst with a chute 3x too slow, 100 km downwind. The
+                # window restarts at the burst; samples start one frame later.
+                if was_descending:
+                    self._collect_descent(flight, frame, vrate)
                 self._maybe_landed(flight, frame, events)
 
         flight.last_lat, flight.last_lon, flight.last_alt = frame.lat, frame.lon, frame.alt
@@ -754,7 +799,8 @@ class FlightTracker:
         garbage out, so only clean fits are kept."""
         if flight.descent_b is not None or not flight.descent_samples:
             return
-        from .descent import fit_descent, shortcut_descent  # local: avoids a cycle
+        from .descent import (descent_exponent, fit_descent,  # local: avoids a cycle
+                              shortcut_descent)
 
         self._save_descent_samples(flight)
         model = fit_descent(flight.descent_samples, self.cfg.descent,
@@ -764,6 +810,11 @@ class FlightTracker:
             model = shortcut_descent(last.v_obs, last.rho, self.cfg.descent)
         if model is not None and not model.clamped:
             flight.descent_b = model.b
+            # how fall speed scaled with density over the whole column - the
+            # other half of the per-family chute prior
+            flight.descent_alpha = descent_exponent(
+                flight.descent_samples, self.cfg.descent,
+                burst_t=flight.burst_t, burst_alt=flight.burst_alt)
             self._persist(flight, profile=True)
 
     def _save_descent_samples(self, flight: Flight) -> None:

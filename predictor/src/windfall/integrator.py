@@ -20,6 +20,7 @@ descent leg starts ``t_ascent`` seconds after the field's anchor time).
 
 from __future__ import annotations
 
+import bisect
 import math
 from datetime import datetime, timedelta
 from typing import Callable
@@ -161,6 +162,17 @@ def integrate_descent(
 _MIN_ASCENT_RATE = 0.1   # m/s floor integrate_ascent applies to the climb
 
 
+def _interp_clamped(x: float, xs, ys) -> float:
+    """Linear interpolation on ascending ``xs``, held flat beyond the ends."""
+    if x <= xs[0]:
+        return ys[0]
+    if x >= xs[-1]:
+        return ys[-1]
+    i = bisect.bisect_right(xs, x)
+    f = (x - xs[i - 1]) / (xs[i] - xs[i - 1])
+    return ys[i - 1] + f * (ys[i] - ys[i - 1])
+
+
 def ascent_reaches_burst(alt: float, burst_alt: float, ascent_rate: float,
                          cfg: IntegratorConfig) -> bool:
     """Whether :func:`integrate_ascent` can climb from ``alt`` to ``burst_alt``
@@ -188,11 +200,17 @@ def integrate_ascent(
     path_max_points: int = 32,
     wind_fn: WindFn | None = None,
     t_offset_s: float = 0.0,
+    rate_shape: tuple[list, list] | None = None,
 ) -> tuple[float, float, float]:
     """Integrate the *ascent* up to ``burst_alt`` advected by the wind profile,
     returning the (lat, lon, sim_seconds) at burst. Used for pre-burst landing
     estimates. ``ascent_rate`` is m/s upward. Heun-averaged like the
     descent, with the same optional 4-D ``wind_fn``.
+
+    ``rate_shape`` = ``(alts, factors)`` makes the climb rate vary with
+    altitude: ``ascent_rate * factor(alt)`` (linear between the points, held
+    flat beyond them) - the site's learned climb profile, see
+    :mod:`windfall.climb`. None climbs at ``ascent_rate`` throughout.
 
     When ``path_out`` is given, ``(lat, lon, alt)`` samples of the rising leg are
     appended into it (down-sampled to ≲ ``path_max_points``) so the caller can
@@ -210,6 +228,8 @@ def integrate_ascent(
         path_out.append((lat, lon, alt))
     stride = 1
     steps = 0
+    shape_alts, shape_f = (rate_shape if rate_shape is not None else (None, None))
+    base_rate = ascent_rate
 
     def wind(p: float, l: float, a: float, ts: float) -> tuple[float, float]:
         if wind_fn is not None:
@@ -221,6 +241,9 @@ def integrate_ascent(
 
     while alt < burst_alt and steps < cfg.max_iterations and sim_t < cfg.max_sim_seconds:
         steps += 1
+        if shape_alts is not None:
+            ascent_rate = max(_MIN_ASCENT_RATE,
+                              base_rate * _interp_clamped(alt, shape_alts, shape_f))
         wu1, wv1 = wind(phi, lam, alt, sim_t)
         cos_phi = math.cos(_clamp_lat(phi))
         phi_p = _clamp_lat(phi + (wv1 / R) * dt)

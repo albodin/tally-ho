@@ -150,14 +150,27 @@ class ProfileConfig:
     # reception dropout) is filled from GFS instead of lerping across it.
     interior_gap_fill_m: float = 600.0
     # How the measured column corrects the model field:
-    #   "blend" - replace: wind = w·measured + (1-w)·model (w decays with
-    #             distance/age). Simple, strong where the model is biased AND
-    #             the trajectory stays near the ascent column.
     #   "bias"  - correct: wind = model + w·(measured - model at the place/time
     #             the layer was actually sampled). Preserves the model's own
-    #             spatial structure; the measurement only shifts it.
-    # Both share the decay constants and the AGL floor below; ablate to choose.
-    correction_mode: str = "blend"
+    #             spatial structure; the measurement only shifts it. The shift
+    #             is a property of the forecast, so it is trusted much further
+    #             than the measured wind itself (the bias_* constants below).
+    #   "blend" - replace: wind = w·measured + (1-w)·model, w decaying with the
+    #             gfs_blend_* constants above and cut off below the AGL floor.
+    # Measured on real descents, the bias form cut the wind part of the
+    # landing error ~18% from above 10 km, ~5% lower down.
+    correction_mode: str = "bias"
+    # Bias mode's weight w = bias_weight · exp(-(distance/bias_distance_km +
+    # age/bias_age_s)). The measured best weight on the ascent's
+    # measured-minus-model offset was ~0.75 nearby, ~0.5 at 100-200 km and two
+    # hours' separation - far wider than the blend's 60 km / 1.5 h.
+    bias_weight: float = 0.8              # never the full offset: part of it is noise
+    bias_distance_km: float = 250.0
+    bias_age_s: float = 14400.0
+    # Below gfs_blend_min_agl_m above ground the weight tapers linearly to this
+    # fraction of itself at the surface (boundary-layer flow is terrain-local,
+    # but the offset keeps some signal there). 0 = no correction at the ground.
+    bias_floor_weight: float = 0.4
     # Live refresh: descent telemetry is itself a wind
     # measurement - closer to the landing zone and newer than the ascent column.
     # When enabled, descent frame pairs keep updating the profile bins they
@@ -178,24 +191,56 @@ class DescentConfig:
     recency_halflife_s: float = 120.0     # weight recent descent points more
     min_fit_points: int = 4               # below this, use single-point shortcut
     default_b: float = 5.5                # ballistic constant for pre-burst/no-data
+    # Density exponent of the fall-speed law v = b·rho^-alpha, used until the
+    # receiver has learned its own per-family value from finished flights
+    # (see windfall.climatology). Constant drag would be 0.5; real sondes shed
+    # drag as the air thickens and measure ~0.4 (0.33-0.50 by family) - at 0.5
+    # a constant fitted at 25-30 km is ~40% too small for the lower air and
+    # the landing runs 10-20 km long. 0.5 restores the old constant-drag model.
+    density_exponent: float = 0.4
+    # How far a flight's exponent typically sits from that value (1-sigma),
+    # before anything is learned. Sizes both how readily the flight's own
+    # evidence moves the exponent and the ETA spread of the ensemble. 0 pins
+    # the exponent (no per-flight refinement, no spread).
+    density_exponent_sigma: float = 0.13
+    # A flight's own exponent so far (slope of ln v on ln rho) only loosely
+    # predicts the rest of its fall; this is that looseness (1-sigma), i.e.
+    # how much the per-flight slope is trusted against the prior. 0 ignores
+    # the flight's own slope.
+    exponent_slope_sigma: float = 0.15
     # Descent character sometimes changes mid-fall (balloon remnants detach,
     # the chute finally inflates ~5-10 km down where air thickens). When the
     # recent per-point ballistic constants step away from the older ones by
     # more than this relative jump, the fit resets to post-change samples only.
     regime_change_rel: float = 0.25
     regime_recent_points: int = 12        # window defining "recent" for the test
-    # Shrink the fitted ballistic constant toward the per-family climatology
-    # prior (the median B of past flights of this sonde family) as pseudo-counts:
-    # B* = (prior_strength·μ0 + n_points·B̂) / (prior_strength + n_points). Just
-    # after burst the fit rests on a handful of noisy points, so the learned
-    # prior dominates; deep into the descent the fit's own points win. 0 disables
-    # (pure live fit). No effect without a climatology prior for the family.
-    prior_strength: float = 6.0
+    # Pseudo-count shrink of the fitted ballistic constant toward the learned
+    # prior: B* = (prior_strength·μ0 + n_points·B̂) / (prior_strength + n_points).
+    # Off by default since 2026-12: the exponent refinement already weighs the
+    # speed seen now against the family's chutes (with the right lever arm for
+    # the altitude), and shrinking B on top of it counted the prior twice -
+    # on real flights it cost accuracy in the first minutes after burst.
+    # 6.0 restores the old behaviour.
+    prior_strength: float = 0.0
+    # Whose past flights count as "this chute": "site" = flights launched from
+    # the same site (falling back to the same sonde variant, then the same
+    # type, while the narrower history is too short), "subtype" = the variant,
+    # "type" = every variant of the type pooled (the pre-2026-12 behaviour).
+    # Sites rig the same type differently enough to fall at very different
+    # speeds.
+    chute_scope: str = "site"
+    # Use how a family's ballistic constant and exponent move together across
+    # flights (a chute that fails to open is both faster and scales less with
+    # density). false treats them as independent.
+    chute_correlation: bool = True
 
 
 @dataclass(slots=True)
 class IntegratorConfig:
-    dt_seconds: float = 1.0               # integrator step (1-2 s)
+    # Step of the best-guess track. 2 s lands within 10 m of 1 s on real
+    # flights (the midpoint scheme's error is far below the wind's) at half
+    # the per-prediction cost.
+    dt_seconds: float = 2.0
     max_iterations: int = 200_000         # runaway guard
     max_sim_seconds: float = 6 * 3600.0
 
@@ -210,7 +255,10 @@ class EnsembleConfig:
     enabled: bool = True
     n_members: int = 100                  # descent ensemble size
     n_members_preburst: int = 60          # pre-burst sweep runs for every sonde aloft
-    dt_seconds: float = 2.0               # member step (perturbations dominate dt error)
+    # Member step. The ring is a spread statistic: at 4 s its size and its
+    # coverage of real landings are unchanged from 2 s (within 1%), for 1.7x
+    # less time per ensemble.
+    dt_seconds: float = 4.0
     # Refresh the ensemble at most this often per flight (sonde time); between
     # refreshes the cached mean-offset/radius rides on the per-frame
     # deterministic prediction. Keeps per-frame descent predictions cheap.
@@ -236,6 +284,14 @@ class EnsembleConfig:
     wind_stats_min_bins: int = 8          # residual samples needed to trust it
     wind_stats_extrap_k: float = 1.5      # extrapolated-column error vs measured residual
     wind_stats_sigma_floor_mps: float = 0.5   # never claim better than this
+    # In "bias" correction mode the residual has already been added back to the
+    # model inside the measured column, so the wind error left there is a
+    # fraction of the residual the spread is sized from - this fraction. At 1.0
+    # (the residual itself) descent rings ran about twice the width their own
+    # coverage target needs; at 0.4 every altitude band covers at least its
+    # 68% target on real landings. No effect in "blend" mode or outside the
+    # column.
+    wind_corrected_scale: float = 0.4
     wind_stats_sigma_cap_mps: float = 15.0
     b_sigma_rel_fit: float = 0.05         # relative B spread floor for a real fit
     b_sigma_rel_shortcut: float = 0.18    # ...for the single-point shortcut
@@ -243,6 +299,12 @@ class EnsembleConfig:
     burst_alt_sigma_m: float = 1500.0     # pre-burst: burst-altitude spread
     ascent_rate_sigma_rel: float = 0.10   # pre-burst: ascent-rate spread
     quantile: float = 0.68                # radius = this quantile of member spread
+    # What the published landing point is. "track": the single best-guess
+    # trajectory, with the ring measured around it. "mean": the members' mean
+    # (the ring around that) - the behaviour before 2026-11. Fall-time errors
+    # are skewed, so the mean sits downwind of the most likely landing; scored
+    # on real landings the track was closer at every altitude.
+    point_estimate: str = "track"
     seed: int | None = None               # fixed RNG seed (None → stable per flight)
     # Run the descent AND pre-burst ensembles through the vectorised
     # (batch-across-members) integrators (windfall.ensemble_vec). Statistically
@@ -266,7 +328,7 @@ class EnsembleConfig:
 class UncertaintyConfig:
     # Heuristic uncertainty radius. Constants are calibration
     # knobs - tune against the replay harness.
-    base_km: float = 0.3                  # irreducible floor near ground
+    base_km: float = 0.2                  # irreducible floor near ground
     per_hour_measured_km: float = 1.5     # km of error per hour of measured flight
     per_hour_extrapolated_km: float = 6.0  # ...per hour of extrapolated/GFS column
     fit_residual_km_per_mps: float = 0.15  # descent-fit residual contribution
@@ -297,6 +359,17 @@ class PredictConfig:
     # topmost (boundary-layer) wind clamped over 30 km of column - errors of
     # 100+ km published with a straight face. No path beats a junk path.
     preburst_min_coverage: float = 0.7
+    # Climb at the launch site's learned rate profile (balloons slow through
+    # the upper troposphere and speed up in the stratosphere, 15-20% each way,
+    # the same way flight after flight) instead of holding the rate seen so
+    # far to burst. false = the old constant rate.
+    climb_profile: bool = True
+    # How far this flight's own pace moves that profile: the profile is scaled
+    # by (rate seen over the last climb_window_m / the profile's rate there)
+    # raised to this power. 0 flies the site's typical climb regardless of
+    # this balloon; 1 trusts one noisy stretch of climb completely.
+    climb_ratio_power: float = 0.5
+    climb_window_m: float = 5000.0
     # Ablation switch: when False the measured ascent column is
     # ignored entirely and predictions run on model (GFS) winds alone - the
     # baseline that tells you what the ascent correction actually buys.
@@ -359,7 +432,13 @@ class DEMConfig:
 class GFSConfig:
     path: str = "gfs"                     # shared volume of downloaded GRIB
     enabled: bool = False                 # off until a downloaded cycle exists
-    download_cadence_hours: float = 6.0
+    # How often to look for a newer forecast cycle. GFS runs every 6 h and
+    # publishes ~3.5-4 h later, at no fixed minute; checking only every 6 h
+    # from whenever the daemon happened to start left the newest cycle unused
+    # for up to 6 h - and, started at the wrong phase, flew the hours past
+    # f012 on winds frozen at the old cycle's last forecast hour. A check that
+    # finds nothing new is one small request.
+    download_cadence_hours: float = 0.5
     download_in_process: bool = True      # run the downloader as an in-app timer
                                           # thread (no separate container)
     # Concurrent forecast-hour fetches per cycle (clamped 1..16, like the DEM
@@ -377,6 +456,11 @@ class GFSConfig:
     # the open-data bucket ~3.5-4 h after the hour. Keeps backtests honest
     # (no forecast that wasn't published yet); a no-op for live caches.
     publication_latency_hours: float = 3.8
+    # A prediction flies through this many hours of forecast past its own
+    # time: the bracketing pair of files plus the same cycle's later hours,
+    # time-interpolated. With only the pair (0) the wind freezes at the second
+    # file's valid time - at most an hour ahead - for the rest of the flight.
+    lookahead_hours: float = 3.0
     # Half-width (degrees) of the subgrid loaded around the flight: downloaded
     # files are level-subset but spatially GLOBAL (GRIB byte ranges are
     # per-message), and a full 0.25° cube is ~1 GB as float arrays - the
@@ -445,6 +529,9 @@ class HRRRConfig:
     download_fxx: list = field(default_factory=lambda: [0, 1, 2, 3])
     download_levels: str = r":(?:UGRD|VGRD|HGT|TMP):\d+(?:\.\d+)? mb:"
     publication_latency_hours: float = 1.0   # HRRR publishes ~50 min after the hour
+    # As gfs.lookahead_hours. Each extra hour is one more windowed cube per
+    # flight area in memory (and one more decode); download_fxx must reach it.
+    lookahead_hours: float = 0.0
     # Live-download cache pruning (see GFSConfig). On by default, unlike GFS:
     # full-CONUS files are ~0.5 GB per hourly cycle, so an unpruned live cache
     # grows ~12 GB/day; pinned (backtest) downloads never prune. 0 disables.
@@ -544,6 +631,10 @@ _LOWER_BOUNDS: dict[tuple[str, str], tuple[float, bool]] = {
     ("profile", "min_dt_seconds"): (0.0, True),
     ("profile", "gfs_blend_distance_km"): (0.0, False),
     ("profile", "gfs_blend_age_s"): (0.0, False),
+    ("profile", "bias_distance_km"): (0.0, False),
+    ("profile", "bias_age_s"): (0.0, False),
+    ("descent", "density_exponent_sigma"): (0.0, True),
+    ("descent", "exponent_slope_sigma"): (0.0, True),
     ("tracker", "vrate_window_seconds"): (0.0, False),
     ("tracker", "burst_consecutive"): (1.0, True),
     ("tracker", "glitch_horizontal_mps"): (0.0, False),
@@ -584,6 +675,12 @@ def validate_config(cfg: Any) -> list[str]:
     if isinstance(b_min, (int, float)) and isinstance(b_max, (int, float)) \
             and not b_min <= b_max:
         problems.append(f"descent.b_min ({b_min}) must not exceed descent.b_max ({b_max})")
+    cs = get("descent", "chute_scope")
+    if cs not in ("site", "subtype", "type"):
+        problems.append(f"descent.chute_scope must be 'site', 'subtype' or 'type' (got {cs!r})")
+    pe = get("ensemble", "point_estimate")
+    if pe is not None and pe not in ("track", "mean"):
+        problems.append(f"ensemble.point_estimate must be 'track' or 'mean' (got {pe!r})")
     q = get("ensemble", "quantile")
     if isinstance(q, (int, float)) and not 0.0 < q < 1.0:
         problems.append(f"ensemble.quantile must be between 0 and 1 (got {q!r})")

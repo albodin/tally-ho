@@ -304,19 +304,38 @@ def predict_site_launch(cfg: Config, source, ground_fn, climatology,
     wind_fn = source.outlook_field(
         site.lat, site.lon, t0=launch,
         select_at=launch + timedelta(minutes=_MID_FLIGHT_MINUTES))
-    site_burst = climatology.burst_alt(site.lat, site.lon, site.family)
+    site_burst = _site_burst(climatology, site)
     burst_alt = estimate_burst_alt(
         current_alt=site.alt_m, ascent_rate=None, burst_timer=None,
         sonde_type=site.family,
         site_burst_alt=site_burst if site_burst is not None else site.burst_alt,
         cfg=cfg,
     )
-    descent_b = climatology.descent_b(site.family)
+    # this site's learned fall-speed law v = b * rho^-alpha, where known (the
+    # site's own flights first: two sites flying one sonde type can rig it to
+    # fall at very different speeds)
+    alpha = alpha_sd = descent_b = b_spread = None
+    chute_fn = getattr(climatology, "chute", None)
+    if chute_fn is not None:
+        chute = chute_fn(site.family, None, site.lat, site.lon,
+                         scope=cfg.descent.chute_scope)
+        if chute is not None:
+            descent_b, alpha, alpha_sd = chute.b, chute.alpha, chute.alpha_sigma
+            b_spread = max(cfg.ensemble.b_sigma_rel_preburst, chute.b_sigma)
+    else:
+        learned = getattr(climatology, "descent_exponent", lambda _f: None)(site.family)
+        alpha, alpha_sd = learned if learned is not None else (None, None)
+        descent_b = climatology.descent_b(site.family)
+        if descent_b is not None:
+            learned_sd = getattr(climatology, "descent_b_spread", lambda _f: None)(site.family)
+            if learned_sd is not None:
+                b_spread = max(cfg.ensemble.b_sigma_rel_preburst, learned_sd)
     if descent_b is None and site.descent_rate:
-        # registry descent_rate is sea-level m/s; v_t = B * rho^-1/2
+        # registry descent_rate is sea-level m/s
+        a = alpha if alpha is not None else cfg.descent.density_exponent
         descent_b = min(cfg.descent.b_max,
                         max(cfg.descent.b_min,
-                            site.descent_rate * math.sqrt(RHO0)))
+                            site.descent_rate * RHO0 ** a))
     # stable per (site, launch, cycle): identical refreshes don't jitter,
     # a new forecast cycle legitimately redraws
     seed = zlib.crc32(f"{site.site_id}|{launch.isoformat()}|"
@@ -327,7 +346,27 @@ def predict_site_launch(cfg: Config, source, ground_fn, climatology,
         profile=profile,
         ascent_rate=site.ascent_rate or 5.0,
         burst_alt=burst_alt, descent_b=descent_b, seed=seed,
+        descent_alpha=alpha, descent_alpha_sigma=alpha_sd,
+        descent_b_sigma_rel=b_spread,
+        climb_profile=_site_climb(climatology, site),
     )
+
+
+def _site_climb(climatology, site):
+    """The site's learned climb-rate profile (its own flights only: another
+    site's balloons say little about this one's), or None."""
+    fn = getattr(climatology, "climb_profile", None)
+    prof = fn(site.lat, site.lon, site.family) if fn is not None else None
+    return prof if prof is not None and prof.scope == "site" else None
+
+
+def _site_burst(climatology, site) -> float | None:
+    """Median burst altitude of this site's own past flights - nothing wider:
+    the registry's per-site figure is the better fallback here."""
+    try:
+        return climatology.burst_alt(site.lat, site.lon, site.family, site_only=True)
+    except TypeError:       # a climatology without the cross-site fallback
+        return climatology.burst_alt(site.lat, site.lon, site.family)
 
 
 def outlook_serial(site_id: str, launch_time: datetime) -> str:

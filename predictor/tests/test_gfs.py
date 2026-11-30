@@ -60,7 +60,7 @@ def test_estimate_burst_alt_ignores_kill_timer():
     # estimates fall through to the sonde-type default.
     alt = estimate_burst_alt(current_alt=20000, ascent_rate=5.0, burst_timer=30600,
                              sonde_type="RS41")
-    assert alt == 35000.0
+    assert alt == 32000.0
 
 
 def test_estimate_burst_alt_ignores_nonpositive_timer():
@@ -72,7 +72,7 @@ def test_estimate_burst_alt_ignores_nonpositive_timer():
 def test_estimate_burst_alt_type_default():
     alt = estimate_burst_alt(current_alt=15000, ascent_rate=None, burst_timer=None,
                              sonde_type="RS41")
-    assert alt == 35000.0
+    assert alt == 32000.0
 
 
 def test_estimate_burst_alt_generic_default():
@@ -99,7 +99,7 @@ def test_estimate_burst_alt_site_climatology_beats_type_table():
     # implausible site values (parse glitches) are ignored
     alt = estimate_burst_alt(current_alt=15000, ascent_rate=None, burst_timer=None,
                              sonde_type="RS41", site_burst_alt=90000.0)
-    assert alt == 35000.0
+    assert alt == 32000.0
 
 
 def test_parse_grib_path_herbie_layout():
@@ -140,6 +140,43 @@ def test_select_bracketing_picks_newest_cycle_and_valid_pair():
     lo, hi = select_bracketing(infos, datetime(2026, 6, 9, 1, tzinfo=timezone.utc))
     assert lo.cycle.hour == hi.cycle.hour == 0
     assert lo.fxx == hi.fxx == 6
+
+
+def test_select_bracketing_prefers_a_cycle_that_actually_brackets():
+    """While a new cycle is still downloading its hours arrive out of order.
+    Taken on sight it flew predictions on winds clamped hours off - or lerped
+    across a hole - with the previous cycle's pair sitting complete."""
+    from windfall.gfs import parse_grib_path, select_bracketing
+
+    def infos(*names):
+        return [parse_grib_path(f"/d/gfs/20260609/x__gfs.{n}") for n in names]
+
+    old = [f"t00z.pgrb2.0p25.f{h:03d}" for h in range(0, 13)]
+    when = datetime(2026, 6, 9, 10, 30, tzinfo=timezone.utc)
+
+    # new 06z cycle has only f000 so far: 10:30 is past its end -> stay on 00z
+    lo, hi = select_bracketing(infos(*old, "t06z.pgrb2.0p25.f000"), when)
+    assert (lo.cycle.hour, lo.fxx, hi.fxx) == (0, 10, 11)
+    # f003 and f007 landed, f004..f006 still in flight: a 4 h hole around
+    # 10:30 is not a bracket on an hourly cache -> still 00z
+    lo, hi = select_bracketing(
+        infos(*old, "t06z.pgrb2.0p25.f000", "t06z.pgrb2.0p25.f003",
+              "t06z.pgrb2.0p25.f007"), when)
+    assert (lo.cycle.hour, lo.fxx, hi.fxx) == (0, 10, 11)
+    # the hours around 10:30 are in: now the newer cycle wins
+    lo, hi = select_bracketing(
+        infos(*old, "t06z.pgrb2.0p25.f000", "t06z.pgrb2.0p25.f004",
+              "t06z.pgrb2.0p25.f005"), when)
+    assert (lo.cycle.hour, lo.fxx, hi.fxx) == (6, 4, 5)
+    # past every cycle's horizon nothing brackets: newest cycle, clamped
+    late = datetime(2026, 6, 9, 20, tzinfo=timezone.utc)
+    lo, hi = select_bracketing(
+        infos(*old, "t06z.pgrb2.0p25.f000", "t06z.pgrb2.0p25.f001"), late)
+    assert (lo.cycle.hour, lo.fxx, hi.fxx) == (6, 1, 1)
+    # a uniformly 3-hourly cache (the outlook's extended files) brackets fine
+    three = infos(*[f"t06z.pgrb2.0p50.f{h:03d}" for h in (0, 3, 6, 9)])
+    lo, hi = select_bracketing(three, when)
+    assert (lo.fxx, hi.fxx) == (3, 6)
 
 
 def test_select_bracketing_never_uses_future_cycle():
@@ -472,6 +509,60 @@ def test_download_gfs_cycle_stages_then_promotes(tmp_path, monkeypatch):
     out2 = download_gfs_cycle(Config(), BBox(44, 6, 46, 8), **kw)
     assert sorted(out2) == sorted(out)
     assert sorted(downloads) == [0, 3]    # second run promoted nothing new
+
+
+def test_latest_pass_skips_a_cycle_already_complete(tmp_path, monkeypatch):
+    # The downloader now looks for a new cycle every half hour, so most passes
+    # find the newest one already on disk: that is answered from filenames -
+    # one "what is the latest cycle" probe, no per-hour archive requests. A
+    # cycle with hours still missing (it publishes over an hour or two) is
+    # topped up, fetching only what is absent.
+    import sys
+    import types
+    from pathlib import Path
+
+    from windfall.geo import BBox
+    from windfall.gfs import download_gfs_cycle
+
+    made, downloads = [], []
+
+    class FakeHerbie:
+        def __init__(self, date, model=None, product=None, fxx=0, save_dir=None,
+                     priority=None):
+            made.append(fxx)
+            self.fxx, self.save_dir = fxx, Path(save_dir)
+            self.grib = self.idx = "https://example/found"
+
+        def get_localFilePath(self, levels):
+            return (self.save_dir / "gfs" / "20260607"
+                    / f"subset_x__gfs.t06z.pgrb2.0p25.f{self.fxx:03d}")
+
+        def download(self, levels, overwrite=False):
+            downloads.append(self.fxx)
+            p = self.get_localFilePath(levels)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+            return p
+
+    class FakeLatest:
+        def __init__(self, **kw):
+            self.date = datetime(2026, 6, 7, 6, 0)
+
+    fake = types.ModuleType("herbie")
+    fake.Herbie = FakeHerbie
+    fake.HerbieLatest = FakeLatest
+    monkeypatch.setitem(sys.modules, "herbie", fake)
+
+    box = BBox(44, 6, 46, 8)
+    out = download_gfs_cycle(Config(), box, fxx=[0, 1, 2], dest=tmp_path)
+    assert len(out) == 3 and sorted(downloads) == [0, 1, 2]
+    made.clear()
+    # same cycle still the latest: nothing to do, and no per-hour probing
+    assert download_gfs_cycle(Config(), box, fxx=[0, 1, 2], dest=tmp_path) == []
+    assert made == []
+    # an hour is missing (was not published yet last pass): only it is fetched
+    assert len(download_gfs_cycle(Config(), box, fxx=[0, 1, 2, 3], dest=tmp_path)) == 4
+    assert sorted(downloads) == [0, 1, 2, 3]
 
 
 def test_download_gfs_cycle_skips_unpublished_hours(tmp_path, monkeypatch, caplog):
@@ -1138,3 +1229,72 @@ def test_assemble_cube_presort_is_bit_identical_to_sorting_after():
     for name in ("lats", "lons", "heights", "u", "v", "temp_k", "pressure_pa"):
         assert np.array_equal(getattr(got, name), getattr(want, name)), name
     assert got.u.flags["C_CONTIGUOUS"]
+
+
+# ---- forecast chain: more than two valid times ---------------------------------
+
+def test_select_series_extends_the_pair_along_its_cycle():
+    """The bracketing pair, then the same cycle's later hours out to the
+    horizon (one file past it) - never another cycle's, never across a hole."""
+    from windfall.gfs import parse_grib_path, select_series
+    names = [f"/d/gfs/20260609/a__gfs.t06z.pgrb2.0p25.f{h:03d}" for h in (3, 4, 5, 6, 7, 9)]
+    names += ["/d/gfs/20260609/b__gfs.t12z.pgrb2.0p25.f000",       # a newer run: not ours
+              "/d/gfs/20260609/z__gfs.t00z.pgrb2.0p25.f012"]
+    infos = [parse_grib_path(n) for n in names]
+    when = datetime(2026, 6, 9, 10, 20, tzinfo=timezone.utc)        # between f004 and f005
+
+    def fxx(horizon):
+        return [i.fxx for i in select_series(infos, when, 0.0, horizon)]
+
+    assert fxx(0.0) == [4, 5]                         # the old pair
+    assert fxx(0.5) == [4, 5]                         # 10:50 is inside the pair
+    assert fxx(1.0) == [4, 5, 6]                      # 11:20 needs f006 (12:00)
+    assert fxx(2.5) == [4, 5, 6, 7]                   # ...and f008 is missing: stop at the hole
+    assert all(i.cycle.hour == 6 for i in select_series(infos, when, 0.0, 6.0))
+    # exactly on a valid hour: one file, extended the same way
+    on_hour = datetime(2026, 6, 9, 11, 0, tzinfo=timezone.utc)
+    assert [i.fxx for i in select_series(infos, on_hour, 0.0, 1.5)] == [5, 6, 7]
+    assert select_series([], when, 0.0, 3.0) is None
+
+
+def test_cube_series_follows_the_forecast_past_the_first_pair():
+    """Three valid times: the field keeps interpolating through the second
+    hour where a lone pair froze, clamps only past the last file, and its
+    batch path agrees with the scalar one."""
+    import numpy as np
+    from datetime import timedelta
+    from windfall.gfs import CubePairWind, CubeSeriesWind, series_field
+
+    cubes = [_cube(T0 + timedelta(hours=h), [30.0, 20.0, u]) for h, u in ((0, 10.0), (1, 14.0), (2, 22.0))]
+    t0 = T0 + timedelta(minutes=30)
+    series = CubeSeriesWind(cubes, t0=t0)
+    pair = CubePairWind(cubes[0], cubes[1], t0=t0)
+    at = lambda f, sim: f(45.0, 7.0, 1000.0, sim)[0]
+    assert at(series, 0.0) == pytest.approx(12.0) == at(pair, 0.0)
+    assert at(series, 1800.0) == pytest.approx(14.0)              # 01:00, on the second file
+    assert at(series, 3600.0) == pytest.approx(18.0)              # 01:30: still moving...
+    assert at(pair, 3600.0) == pytest.approx(14.0)                # ...where the pair had frozen
+    assert at(series, 99999.0) == pytest.approx(22.0)             # past the last file: held
+    z = np.zeros(3)
+    alts = np.array([1000.0, 3000.0, 9000.0])
+    for sim in (0.0, 2400.0, 5000.0, 99999.0):
+        wc = series.batch_c(z + 45.0, z + 7.0, alts, sim)
+        u, v = series.batch(z + 45.0, z + 7.0, alts, sim, shared=True)
+        for k, a in enumerate(alts):
+            su, sv = series(45.0, 7.0, float(a), sim)
+            assert wc[k].real == pytest.approx(su) and wc[k].imag == pytest.approx(sv)
+            assert u[k] == pytest.approx(su) and v[k] == pytest.approx(sv)
+    low = min(series.column_levels(45.0, 7.0, 3600.0), key=lambda l: l.height_m)
+    assert low.u == pytest.approx(18.0)
+
+    # the field builder: pair for two files, chain for more, nothing without the pair
+    from windfall.gfs import GribFileInfo
+    infos = [GribFileInfo(path=f"f{h}", cycle=T0, fxx=h) for h in range(3)]
+    by_path = {i.path: c for i, c in zip(infos, cubes)}
+    load = lambda i: by_path[i.path]
+    assert isinstance(series_field(infos[:2], t0, load), CubePairWind)
+    assert isinstance(series_field(infos, t0, load), CubeSeriesWind)
+    assert isinstance(series_field(infos, t0, lambda i: None if i.fxx == 2 else by_path[i.path]),
+                      CubePairWind)                                 # a later file unreadable
+    assert series_field(infos, t0, lambda i: None if i.fxx == 1 else by_path[i.path]) is None
+    assert series_field(None, t0, load) is None

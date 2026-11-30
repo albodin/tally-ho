@@ -1,5 +1,6 @@
 """Tests for the Monte Carlo landing ensemble."""
 
+import math
 import random
 from datetime import datetime, timezone
 
@@ -266,7 +267,8 @@ def test_vectorised_preburst_zero_noise_collapses_to_deterministic():
         profile=p, cfg=mem_cfg)
     det = integrate_descent(
         lat=b_lat, lon=b_lon, alt=30000.0, t0=T0 + timedelta(seconds=t_asc),
-        profile=p, descent=DescentModel(b=5.5, residual_mps=0.0, n_points=0),
+        profile=p, descent=DescentModel(b=5.5, residual_mps=0.0, n_points=0,
+                                        alpha=cfg.descent.density_exponent),
         ground_fn=_flat(), cfg=mem_cfg, t_offset_s=t_asc)
     ens = ensemble_preburst_vec(lat=45.0, lon=7.0, alt=12000.0, t0=T0,
                                 burst_alt=30000.0, ascent_rate=5.0,
@@ -300,3 +302,122 @@ def test_preburst_landings_vec_is_the_summarised_ensemble():
     landings0, n0 = preburst_landings_vec(rng=random.Random(7), **{**kw, "n": 0})
     assert (landings0, n0) == ([], 0)
     assert ensemble_preburst_vec(rng=random.Random(7), **{**kw, "n": 0}) is None
+
+
+def test_summarise_centres_the_ring_on_a_given_point():
+    """With a centre the radius is measured around it and it is the point
+    returned - the ring that belongs to the published track - instead of
+    around the members' mean."""
+    from datetime import datetime, timezone
+
+    from windfall.ensemble import _summarise
+    from windfall.geo import haversine_km
+
+    eta = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    # a skewed cloud: most members near 45.0, a tail strung out to the north
+    lats = [45.0 + 0.001 * i for i in range(20)] + [45.1 + 0.05 * i for i in range(6)]
+    landings = [(la, 7.0, eta) for la in lats]
+    mean = _summarise(landings, len(landings), 0.68)
+    assert mean.lat > 45.03                               # dragged by the tail
+    track = _summarise(landings, len(landings), 0.68, center=(45.01, 7.0))
+    assert (track.lat, track.lon) == (45.01, 7.0)
+    dists = sorted(haversine_km(45.01, 7.0, la, 7.0) for la in lats)
+    assert dists[16] <= track.radius_km <= dists[18]      # the 68% quantile
+    assert track.n_members == len(landings)
+
+
+def test_point_estimate_setting_selects_track_or_member_mean():
+    """Default: the published landing is the best-guess track itself, the ring
+    centred on it. "mean" restores the member-mean point."""
+    from windfall.models import FlightState
+    from windfall.predictor import Predictor
+    from windfall.telemetry import parse_frame
+    from windfall.tracker import FlightTracker
+    from tests.conftest import simulate_flight
+
+    def predict(point):
+        cfg = _cfg(40)
+        cfg.ensemble.point_estimate = point
+        cfg.ensemble.wind_bias_sigma_mps = 3.0
+        tracker = FlightTracker(cfg)
+        for fr in (parse_frame(m) for m in simulate_flight(serial="PT1").frames):
+            fl, _ = tracker.update(fr)
+            if fl.state == FlightState.DESCENT and fr.alt < 20000:
+                break
+        p = Predictor(cfg)
+        return p.predict(fl), p
+
+    track, p_track = predict("track")
+    mean, _ = predict("mean")
+    (_t, dlat, dlon, _r), = p_track._ens_cache.values()
+    assert (dlat, dlon) == (0.0, 0.0)                     # no offset from the track
+    assert (mean.land_lat, mean.land_lon) != (track.land_lat, track.land_lon)
+    assert track.uncertainty_radius_km > 0 and mean.uncertainty_radius_km > 0
+
+
+# ---- wind spread once the bias correction has spent the residual ----------------
+
+def test_corrected_scale_shrinks_the_spread_inside_the_measured_column():
+    """The spread is sized from the ascent's measured-minus-model residual. In
+    bias mode that residual has already been added back inside the measured
+    column, so only a fraction of it is still error there - in blend mode, and
+    above/below the column, it is all still error."""
+    import numpy as np
+
+    from windfall.ensemble import corrected_scale
+    from windfall.ensemble_vec import _MemberWind, _resolve_sigmas
+    from windfall.profile import WindResidualStats
+
+    stats = WindResidualStats(n_bins=40, sigma_mps=3.0, bias_u=1.5, bias_v=-1.0,
+                              bias_pc_mps=2.0, corr_len_m=1500.0)
+    cfg = Config()
+    assert cfg.profile.correction_mode == "bias"
+    s = cfg.ensemble.wind_corrected_scale
+    assert 0.0 < s < 1.0
+    assert corrected_scale(cfg, stats) == s
+    assert corrected_scale(cfg, None) == 1.0             # no residual measured
+    sig_meas, sig_extrap, bias, _ = _resolve_sigmas(cfg, stats)
+    assert sig_meas == pytest.approx(3.0 * s)
+    assert sig_extrap == pytest.approx(cfg.ensemble.wind_stats_extrap_k * 3.0)
+    assert bias == pytest.approx(2.0)                     # scaled where it applies, below
+
+    blend = Config()
+    blend.profile.correction_mode = "blend"
+    assert corrected_scale(blend, stats) == 1.0
+    assert _resolve_sigmas(blend, stats)[0] == pytest.approx(3.0)
+
+    # the per-member constant offset: scaled inside the column, whole outside it
+    n = 4000
+    wind = _MemberWind(wind_fn=None, profile=None, cfg=cfg,
+                       nrng=np.random.default_rng(1), n=n,
+                       measured_range=(1000.0, 20000.0), stats=stats,
+                       grid=np.array([0.0, 40000.0]), wc_g=np.zeros(2, dtype=complex))
+    active = np.ones(n, dtype=bool)
+    z = np.zeros(n)
+    inside = wind.eval(z, z, np.full(n, 10000.0), active, 0.0, None)
+    wind.have_e = False
+    outside = wind.eval(z, z, np.full(n, 25000.0), active, 0.0, None)
+    sd_in = float(np.std(inside.real))
+    sd_out = float(np.std(outside.real))
+    assert sd_in == pytest.approx(math.hypot(2.0 * s, 3.0 * s), rel=0.08)
+    assert sd_out == pytest.approx(math.hypot(2.0, cfg.ensemble.wind_stats_extrap_k * 3.0),
+                                   rel=0.08)
+
+    # and the scalar ensemble's member wind agrees
+    import random
+
+    from windfall.ensemble import _ar1_wind
+    from windfall.profile import FlightProfile
+    prof = FlightProfile(bin_size_m=250.0)
+    prof.add_sample(500.0, 0.0, 0.0)
+    rng = random.Random(3)
+    us_in, us_out = [], []
+    for _ in range(3000):
+        w = _ar1_wind(lambda la, lo, a, t: (0.0, 0.0), prof, rng, cfg,
+                      (1000.0, 20000.0), stats)
+        us_in.append(w(45.0, 7.0, 10000.0, 0.0)[0])
+        w = _ar1_wind(lambda la, lo, a, t: (0.0, 0.0), prof, rng, cfg,
+                      (1000.0, 20000.0), stats)
+        us_out.append(w(45.0, 7.0, 25000.0, 0.0)[0])
+    assert float(np.std(us_in)) == pytest.approx(sd_in, rel=0.1)
+    assert float(np.std(us_out)) == pytest.approx(sd_out, rel=0.1)
