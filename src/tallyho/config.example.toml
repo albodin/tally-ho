@@ -229,9 +229,9 @@
 [notify]                           # ntfy push alerts (who gets them: each watched location)
 # Per-location choices - which alert kinds, quiet hours, the outlook threshold -
 # live on the watched location itself (dashboard → Locations & alerts).
-# Where tapping a push goes: {lat}/{lon} = the (predicted) landing, {zoom} =
-# 13 for a live flight, 9 for an outlook forecast.
-# map_url_template = "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map={zoom}/{lat}/{lon}"  # tap target of a push
+# The "Map" button on launch and outlook pushes: {lat}/{lon} = the predicted
+# landing, {zoom} = 13 for a launched flight, 9 for an outlook forecast.
+# map_url_template = "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map={zoom}/{lat}/{lon}"  # "Map" button URL
 # track_url_template = "https://sondehub.org/{serial}"   # the "Open track" button ({serial})
 # update_move_km = 5.0              # re-alert a descending sonde when its predicted landing moves this far
 # update_throttle_seconds = 600.0   # at most one such update per flight and location in this window

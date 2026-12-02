@@ -103,6 +103,8 @@ class NtfyMessage:
     body: str
     priority: int = 3
     tags: list[str] = field(default_factory=list)
+    # tap URL. Alerts leave it unset: with one, a tap opens the URL instead
+    # of the ntfy app, so a long body could never be read in full
     click: str | None = None
     # ntfy JSON action objects, e.g. {"action": "view", "label": ..., "url": ...}
     actions: list[dict] = field(default_factory=list)
@@ -754,7 +756,6 @@ class AlertManager:
         return self._msg(
             sub, now, title=title, body=self._body(flight, prediction, m),
             priority=4, tags=["balloon"],
-            click=self._map_url(prediction.land_lat, prediction.land_lon),
             actions=self._live_actions(flight.serial, prediction.land_lat,
                                        prediction.land_lon),
             sequence_id=self._flight_seq(sub, flight), kind=AlertType.INBOUND.value,
@@ -771,7 +772,6 @@ class AlertManager:
         return self._msg(
             sub, now, title=title, body=body, priority=3,
             tags=["balloon", "arrows_counterclockwise"],
-            click=self._map_url(prediction.land_lat, prediction.land_lon),
             actions=self._live_actions(flight.serial, prediction.land_lat,
                                        prediction.land_lon),
             sequence_id=self._flight_seq(sub, flight), kind=AlertType.UPDATE.value,
@@ -796,7 +796,6 @@ class AlertManager:
         return self._msg(
             sub, now, title=title, body=body, priority=3,
             tags=["balloon", "arrow_right"],
-            click=self._map_url(prediction.land_lat, prediction.land_lon),
             actions=self._live_actions(flight.serial, prediction.land_lat,
                                        prediction.land_lon),
             sequence_id=self._flight_seq(sub, flight), kind=AlertType.LEFT_AREA.value,
@@ -821,7 +820,6 @@ class AlertManager:
         return self._msg(
             sub, now, title=title, body=body, priority=4,
             tags=["balloon", "white_check_mark"],
-            click=self._map_url(flight.last_lat, flight.last_lon),
             actions=self._live_actions(flight.serial, flight.last_lat,
                                        flight.last_lon, copy=True),
             sequence_id=self._flight_seq(sub, flight), kind=AlertType.LANDED.value,
@@ -846,14 +844,12 @@ class AlertManager:
                          f"circle) at {self._hhmm_tz(prediction.land_eta)}.")
         lines.append(f"Tracking it now - this notification updates if it heads "
                      f"for {name}.")
-        click = (self._map_url(prediction.land_lat, prediction.land_lon)
-                 if prediction is not None
-                 else self.cfg.notify.track_url_template.format(
-                     serial=urllib.parse.quote(flight.serial, safe="")))
+        acts = ([self._map_action(prediction.land_lat, prediction.land_lon)]
+                if prediction is not None else [])
         return self._msg(
             sub, now, title=title, body="\n".join(lines), priority=3,
-            tags=["balloon", "rocket"], click=click,
-            actions=self._track_action(flight.serial),
+            tags=["balloon", "rocket"],
+            actions=acts + self._track_action(flight.serial),
             sequence_id=self._flight_seq(sub, flight), kind=AlertType.AIRBORNE.value,
             alert_keys=[self._key(sub, flight, AlertType.AIRBORNE)])
 
@@ -892,7 +888,7 @@ class AlertManager:
         return self._msg(
             sub, now, title=title, body="\n".join(lines), priority=3 if firm else 2,
             tags=["crystal_ball"],
-            click=self._map_url(best["land_lat"], best["land_lon"], zoom=9),
+            actions=[self._map_action(best["land_lat"], best["land_lon"], zoom=9)],
             sequence_id=self._digest_seq(sub), kind=AlertType.OUTLOOK.value)
 
     def _outlook_gone_msg(self, sub: Subscriber, fell: list[dict],
@@ -929,6 +925,9 @@ class AlertManager:
     def _map_url(self, lat: float, lon: float, zoom: int = 13) -> str:
         return self.cfg.notify.map_url_template.format(
             lat=round(lat, 5), lon=round(lon, 5), zoom=zoom)
+
+    def _map_action(self, lat: float, lon: float, zoom: int = 13) -> dict:
+        return {"action": "view", "label": "Map", "url": self._map_url(lat, lon, zoom)}
 
     def _track_action(self, serial: str) -> list[dict]:
         url = self.cfg.notify.track_url_template.format(

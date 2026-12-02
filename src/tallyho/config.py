@@ -78,8 +78,9 @@ class ROIConfig:
 
 @dataclass(slots=True)
 class NotifyConfig:
-    # Where tapping a push goes: {lat}/{lon} = the (predicted) landing, {zoom}
-    # = 13 for live flights, 9 for an outlook forecast (optional placeholder).
+    # The "Map" button on launch and outlook pushes (a tap opens the full
+    # message in ntfy): {lat}/{lon} = the predicted landing, {zoom} = 13 for a
+    # launched flight, 9 for an outlook forecast (optional placeholder).
     map_url_template: str = "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map={zoom}/{lat}/{lon}"
     track_url_template: str = "https://sondehub.org/{serial}"   # "Open track" button
     update_move_km: float = 5.0           # UPDATE alert if landing moves > this

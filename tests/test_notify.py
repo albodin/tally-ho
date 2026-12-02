@@ -64,7 +64,7 @@ def test_inbound_sent_once(store):
     assert sent1[0].priority == 4
     assert sent1[0].markdown is False
     assert sent1[0].token_ref == "NTFY_TOKEN"
-    assert sent1[0].click  # map link present
+    assert sent1[0].click is None  # a tap opens the full message in ntfy
     assert sent2 == []     # de-duped
 
 
@@ -413,6 +413,8 @@ def test_live_lifecycle_shares_one_sequence_id_and_names_the_location(store):
     assert all("alice" in m.title for m in sink.sent)
     # Navigate (geo:) on every live push; Copy coords only once it's down
     assert all(m.actions[0]["url"].startswith("geo:") for m in sink.sent)
+    # no tap URL: a tap opens the whole message in the ntfy app
+    assert all(m.click is None for m in sink.sent)
     landed = sink.sent[-1]
     assert [a["action"] for a in landed.actions] == ["view", "copy", "view"]
     assert landed.actions[1]["value"] == "45.10000, 7.00000"
@@ -629,7 +631,9 @@ def test_outlook_digest_one_push_for_many_launches(store):
     assert lines[1] == "Mon 23:00 Essen · 69% · lands ~01:00, ~5 km N (±25 km)"
     assert "GFS 07 Jun 06Z forecast" in msg.body
     assert msg.sequence_id == f"th-{subs[0].id}-outlook"
-    assert "#map=9/" in msg.click
+    assert msg.click is None
+    assert [a["label"] for a in msg.actions] == ["Map"]
+    assert "#map=9/" in msg.actions[0]["url"]
     # both launches are recorded for the alerts list, with their site + chance
     row = store.get_alert(subs[0].id, "10410@23:00", l2.date(), AlertType.OUTLOOK)
     assert row and row["delivery"] == "sent"
@@ -742,6 +746,8 @@ def test_airborne_links_a_live_flight_to_its_outlook_launch(store):
     assert [m.kind for m in out] == ["AIRBORNE"]
     assert out[0].title == "Essen launch is up · forecast gave 69% near alice"
     assert "Currently predicted to land 4.4 km N of alice (inside" in out[0].body
+    assert out[0].click is None
+    assert [a["label"] for a in out[0].actions] == ["Map", "Open track"]
     # once; and the INBOUND that follows replaces it (same sequence id)
     assert mgr.handle_airborne(f, subs, now=launch) == []
     inbound = mgr.handle_prediction(_flight(), _pred(), subs, now=launch)
