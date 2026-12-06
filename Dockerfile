@@ -1,6 +1,6 @@
 # tally-ho monolith: ingest + tracker + predictor + notifier.
 # Pinned by digest (multi-arch index) for reproducible builds; Dependabot bumps it.
-FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS base
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS base
 
 # System libs for rasterio (DEM) and cfgrib/eccodes (reading GFS GRIB).
 # rasterio ships GDAL in its manylinux wheel, but that GDAL still dlopen()s a few
